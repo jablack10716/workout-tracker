@@ -80,6 +80,15 @@ function formatRepRange(min?: number | null, max?: number | null): string | null
   return single ? `${single} reps` : null;
 }
 
+function isUnifiedSupersetRoundComplete(slots: ActiveWorkoutSet[]): boolean {
+  if (slots.length === 0) return false;
+  if (!slots.some((s) => s.is_completed)) return false;
+  const positiveRepSlots = slots.filter((s) => (parseInt(s.reps, 10) || 0) > 0);
+  return positiveRepSlots.length > 0
+    ? positiveRepSlots.every((s) => s.is_completed)
+    : slots.every((s) => s.is_completed);
+}
+
 function isCappedDumbbellExercise(
   ex: Pick<ActiveWorkoutExercise, 'is_bodyweight_only' | 'equipment' | 'name'>,
   maxDumbbellWeightLbs: number | null
@@ -263,6 +272,501 @@ async function fetchExerciseHistoryMap(
   }
 
   return exerciseHistoryMap;
+}
+
+interface SupersetGroupItem {
+  ex: ActiveWorkoutExercise;
+  originalIndex: number;
+}
+
+interface SupersetRoundCardProps {
+  supersetId: string;
+  letter: string;
+  roundIdx: number;
+  roundRestDuration: number;
+  anyGroupUnilateral: boolean;
+  isUnifiedSupersetMode: boolean;
+  groupItems: SupersetGroupItem[];
+  onToggleRound: (supersetId: string, roundIndex: number) => void;
+  onToggleSetComplete: (exIdx: number, setIdx: number) => void;
+  onChangeWeight: (exIdx: number, setIdx: number, val: string) => void;
+  onChangeReps: (exIdx: number, setIdx: number, val: string) => void;
+  onCycleSetType: (exIdx: number, setIdx: number) => void;
+  onCycleRir: (exIdx: number, setIdx: number) => void;
+}
+
+function SupersetRoundCard({
+  supersetId,
+  letter,
+  roundIdx,
+  roundRestDuration,
+  anyGroupUnilateral,
+  isUnifiedSupersetMode,
+  groupItems,
+  onToggleRound,
+  onToggleSetComplete,
+  onChangeWeight,
+  onChangeReps,
+  onCycleSetType,
+  onCycleRir,
+}: SupersetRoundCardProps) {
+  const roundNumber = roundIdx + 1;
+  const roundExercises = groupItems.filter((item) => Boolean(item.ex.sets[roundIdx]));
+  const roundSlots = roundExercises
+    .map((item) => item.ex.sets[roundIdx])
+    .filter((s): s is ActiveWorkoutSet => Boolean(s));
+  const isRoundComplete = isUnifiedSupersetMode
+    ? isUnifiedSupersetRoundComplete(roundSlots)
+    : roundExercises.length > 0 &&
+      roundExercises.every((item) => Boolean(item.ex.sets[roundIdx]?.is_completed));
+
+  return (
+    <View
+      className={`p-3.5 rounded-2xl border mb-4 ${
+        isRoundComplete
+          ? 'bg-emerald-950/20 border-emerald-500/30'
+          : 'bg-slate-900 border-slate-800'
+      }`}
+    >
+      {/* Round Header Bar */}
+      <View className="flex-row justify-between items-center mb-3 pb-2 border-b border-slate-800/80">
+        <View className="flex-row items-center">
+          <View
+            className={`w-6 h-6 rounded-full items-center justify-center mr-2 ${
+              isRoundComplete ? 'bg-emerald-500/20' : 'bg-indigo-600/30'
+            }`}
+          >
+            <Text
+              className={`font-black text-xs ${
+                isRoundComplete ? 'text-emerald-400' : 'text-indigo-300'
+              }`}
+            >
+              {roundNumber}
+            </Text>
+          </View>
+          <Text className="text-white font-extrabold text-sm tracking-wide">
+            ROUND {roundNumber}
+          </Text>
+        </View>
+
+        {isRoundComplete ? (
+          <View className="bg-emerald-500/20 px-2.5 py-0.5 rounded-full border border-emerald-500/30 flex-row items-center">
+            <CheckCircle2 color="#34d399" size={12} className="mr-1" />
+            <Text className="text-emerald-300 text-[11px] font-bold">Round Completed</Text>
+          </View>
+        ) : (
+          <View className="bg-slate-800 px-2.5 py-0.5 rounded-full border border-slate-700">
+            <Text className="text-slate-400 text-[11px] font-medium">In Progress</Text>
+          </View>
+        )}
+      </View>
+
+      {isUnifiedSupersetMode ? (
+        <>
+          {/* Compact Column Subheaders for Unified Single-Check Mode */}
+          <View className="flex-row items-center mb-1.5">
+            <View className="flex-1 flex-row items-center px-2.5 gap-1.5">
+              <Text className="flex-1 text-slate-500 text-[10px] font-bold text-center uppercase tracking-wider">
+                {anyGroupUnilateral ? 'Load (ea)' : 'Load'}
+              </Text>
+              <Text className="flex-1 text-slate-500 text-[10px] font-bold text-center uppercase tracking-wider">
+                Reps
+              </Text>
+              <Text className="w-11 text-slate-500 text-[10px] font-bold text-center uppercase tracking-wider">
+                RIR
+              </Text>
+            </View>
+            <View className="w-[52px] ml-2 items-center">
+              <Text className="text-slate-500 text-[10px] font-bold uppercase tracking-wider">
+                Round
+              </Text>
+            </View>
+          </View>
+
+          {/* Tightly Stacked Exercise Slots + One Tall Round Check Button */}
+          <View className="flex-row items-stretch">
+            <View
+              className={`flex-1 rounded-xl border overflow-hidden ${
+                isRoundComplete
+                  ? 'bg-emerald-950/25 border-emerald-500/40'
+                  : 'bg-slate-800/70 border-slate-700/60'
+              }`}
+            >
+              {roundExercises.map((item, subIdx) => {
+                const groupEx = item.ex;
+                const originalExIdx = item.originalIndex;
+                const setData = groupEx.sets[roundIdx];
+                if (!setData) return null;
+
+                const tag = `${letter}${groupEx.superset_order || subIdx + 1}`;
+                const activeSetType: SetType = setData.set_type || 'normal';
+                const typeBadgeMeta = getSetTypeBadgeMeta(activeSetType, tag);
+                const tagDisplayLabel =
+                  activeSetType === 'normal' ? tag : `${typeBadgeMeta.label}•${tag}`;
+                const prevSummary = setData.prev_performance || groupEx.prev_performance || '—';
+                const isSlotSkipped = isRoundComplete && !setData.is_completed;
+                const isSlotWarmup = activeSetType === 'warmup';
+
+                return (
+                  <View
+                    key={`ex_${originalExIdx}_set_${roundIdx}`}
+                    className={`px-2.5 py-2 ${
+                      subIdx > 0 ? 'border-t border-slate-800/60' : ''
+                    } ${
+                      isSlotWarmup
+                        ? isRoundComplete
+                          ? 'bg-amber-950/20'
+                          : 'bg-amber-950/10'
+                        : ''
+                    } ${isSlotSkipped ? 'opacity-50' : ''}`}
+                  >
+                    {/* Slot Header: Set Type Tag, Exercise Title, EA Badge, PREVIOUS */}
+                    <View className="flex-row items-center justify-between mb-1.5">
+                      <View className="flex-row items-center flex-1 mr-2">
+                        <TouchableOpacity
+                          onPress={() => onCycleSetType(originalExIdx, roundIdx)}
+                          activeOpacity={0.7}
+                          className={`px-1.5 py-0.5 rounded mr-1.5 ${
+                            activeSetType === 'normal'
+                              ? 'bg-indigo-500/30 border border-indigo-500/50'
+                              : typeBadgeMeta.containerClass
+                          }`}
+                        >
+                          <Text
+                            className={`font-mono font-bold text-[10px] ${
+                              activeSetType === 'normal'
+                                ? 'text-indigo-300'
+                                : typeBadgeMeta.textClass
+                            }`}
+                          >
+                            {tagDisplayLabel}
+                          </Text>
+                        </TouchableOpacity>
+                        <Text
+                          className="text-white font-bold text-xs flex-shrink"
+                          numberOfLines={1}
+                        >
+                          {groupEx.name}
+                        </Text>
+                        {groupEx.is_unilateral && (
+                          <View className="bg-cyan-500/20 px-1 py-0.5 rounded ml-1 border border-cyan-500/40">
+                            <Text className="text-cyan-300 text-[8px] font-extrabold">EA</Text>
+                          </View>
+                        )}
+                      </View>
+                      <Text
+                        className="text-slate-400 text-[10px] font-medium flex-shrink-0"
+                        numberOfLines={1}
+                      >
+                        {prevSummary}
+                      </Text>
+                    </View>
+
+                    {/* Slot Controls: Weight/BW, Reps, RIR */}
+                    <View className="flex-row items-center gap-1.5">
+                      <View className="flex-1 justify-center">
+                        {groupEx.is_bodyweight_only ? (
+                          <View className="h-9 rounded-lg bg-slate-900/60 border border-slate-700 items-center justify-center">
+                            <Text className="text-slate-300 font-bold text-xs">BW</Text>
+                          </View>
+                        ) : (
+                          <TextInput
+                            className={`h-9 rounded-lg px-1.5 py-0 text-center font-bold text-sm border ${
+                              isRoundComplete
+                                ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
+                                : 'bg-slate-900 text-white border-slate-700'
+                            }`}
+                            style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                            keyboardType="numeric"
+                            placeholder={groupEx.is_unilateral ? 'lbs ea' : 'lbs'}
+                            placeholderTextColor="#475569"
+                            value={setData.weight}
+                            onChangeText={(v) => onChangeWeight(originalExIdx, roundIdx, v)}
+                            editable={!isRoundComplete}
+                            selectTextOnFocus
+                          />
+                        )}
+                      </View>
+
+                      <View className="flex-1 justify-center">
+                        <TextInput
+                          className={`h-9 rounded-lg px-1.5 py-0 text-center font-bold text-sm border ${
+                            isRoundComplete
+                              ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
+                              : 'bg-slate-900 text-white border-slate-700'
+                          }`}
+                          style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                          keyboardType="numeric"
+                          placeholder="reps"
+                          placeholderTextColor="#475569"
+                          value={setData.reps}
+                          onChangeText={(v) => onChangeReps(originalExIdx, roundIdx, v)}
+                          editable={!isRoundComplete}
+                          selectTextOnFocus
+                        />
+                      </View>
+
+                      <View className="w-11 justify-center items-center">
+                        <TouchableOpacity
+                          onPress={() => onCycleRir(originalExIdx, roundIdx)}
+                          activeOpacity={0.7}
+                          className={`h-9 w-full rounded-lg items-center justify-center border ${
+                            setData.rir !== null && setData.rir !== undefined
+                              ? 'bg-indigo-500/20 border-indigo-500/40'
+                              : 'bg-slate-900 border-slate-700'
+                          }`}
+                        >
+                          <Text
+                            className={`font-bold text-xs ${
+                              setData.rir !== null && setData.rir !== undefined
+                                ? 'text-indigo-200'
+                                : 'text-slate-500'
+                            }`}
+                          >
+                            {formatRirLabel(setData.rir)}
+                          </Text>
+                        </TouchableOpacity>
+                      </View>
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+
+            {/* Unified Tall Thumb-Friendly Round Check Button */}
+            <TouchableOpacity
+              onPress={() => onToggleRound(supersetId, roundIdx)}
+              activeOpacity={0.75}
+              accessibilityRole="button"
+              accessibilityLabel={`Complete Round ${roundNumber}`}
+              className={`w-[52px] ml-2 self-stretch rounded-xl items-center justify-center border ${
+                isRoundComplete
+                  ? 'bg-emerald-500 border-emerald-400'
+                  : 'bg-slate-800 border-slate-700'
+              }`}
+            >
+              {isRoundComplete ? (
+                <Check color="white" size={24} strokeWidth={3} />
+              ) : (
+                <View className="items-center justify-center">
+                  <Check color="#64748b" size={20} strokeWidth={2.5} />
+                  <Text className="text-slate-400 text-[9px] font-bold uppercase mt-1 tracking-wider">
+                    Done
+                  </Text>
+                </View>
+              )}
+            </TouchableOpacity>
+          </View>
+        </>
+      ) : (
+        <>
+          {/* Column Subheaders (Transition Breather Mode: supersetTransitionSeconds > 0) */}
+          <View className="flex-row items-center px-1 mb-1.5">
+            <Text className="flex-1 text-slate-500 text-[11px] font-bold uppercase tracking-wider">
+              Exercise / Prev
+            </Text>
+            <Text className="w-16 text-slate-500 text-[11px] font-bold text-center uppercase tracking-wider">
+              {anyGroupUnilateral ? 'Load (ea)' : 'Load'}
+            </Text>
+            <Text className="w-14 text-slate-500 text-[11px] font-bold text-center uppercase tracking-wider">
+              Reps
+            </Text>
+            <Text className="w-10 text-slate-500 text-[11px] font-bold text-center uppercase tracking-wider">
+              RIR
+            </Text>
+            <Text className="w-10 text-slate-500 text-[11px] font-bold text-right uppercase tracking-wider">
+              Done
+            </Text>
+          </View>
+
+          {/* Individual Exercise Rows within this Round */}
+          {groupItems.map((item, subIdx) => {
+            const groupEx = item.ex;
+            const originalExIdx = item.originalIndex;
+            const setData = groupEx.sets[roundIdx];
+            if (!setData) return null;
+
+            const tag = `${letter}${groupEx.superset_order || subIdx + 1}`;
+            const isDone = setData.is_completed;
+            const activeSetType: SetType = setData.set_type || 'normal';
+            const typeBadgeMeta = getSetTypeBadgeMeta(activeSetType, tag);
+            const tagDisplayLabel =
+              activeSetType === 'normal' ? tag : `${typeBadgeMeta.label}•${tag}`;
+            const prevSummary = setData.prev_performance || groupEx.prev_performance || '—';
+
+            return (
+              <View key={`ex_${originalExIdx}_set_${roundIdx}`}>
+                <View
+                  className={`py-2 px-2 rounded-xl border flex-row items-center ${
+                    isDone
+                      ? activeSetType === 'warmup'
+                        ? 'bg-amber-950/20 border-amber-500/40'
+                        : 'bg-emerald-950/30 border-emerald-500/40'
+                      : activeSetType === 'warmup'
+                      ? 'bg-slate-800/80 border-amber-500/30'
+                      : 'bg-slate-800/80 border-slate-700/60'
+                  }`}
+                >
+                  {/* Left Exercise Info & Tap-to-Cycle Type Tag */}
+                  <View className="flex-1 mr-1.5 justify-center">
+                    <View className="flex-row items-center mb-0.5">
+                      <TouchableOpacity
+                        onPress={() => onCycleSetType(originalExIdx, roundIdx)}
+                        activeOpacity={0.7}
+                        className={`px-1.5 py-0.5 rounded mr-1.5 ${
+                          activeSetType === 'normal'
+                            ? 'bg-indigo-500/30 border border-indigo-500/50'
+                            : typeBadgeMeta.containerClass
+                        }`}
+                      >
+                        <Text
+                          className={`font-mono font-bold text-[10px] ${
+                            activeSetType === 'normal'
+                              ? 'text-indigo-300'
+                              : typeBadgeMeta.textClass
+                          }`}
+                        >
+                          {tagDisplayLabel}
+                        </Text>
+                      </TouchableOpacity>
+                      <Text
+                        className="text-white font-bold text-xs flex-shrink"
+                        numberOfLines={1}
+                      >
+                        {groupEx.name}
+                      </Text>
+                      {groupEx.is_unilateral && (
+                        <View className="bg-cyan-500/20 px-1 py-0.5 rounded ml-1 border border-cyan-500/40">
+                          <Text className="text-cyan-300 text-[8px] font-extrabold">EA</Text>
+                        </View>
+                      )}
+                    </View>
+                    <Text className="text-slate-400 text-[11px] pl-0.5" numberOfLines={1}>
+                      {prevSummary}
+                    </Text>
+                  </View>
+
+                  {/* Weight Input */}
+                  <View className="w-16 px-0.5 justify-center">
+                    {groupEx.is_bodyweight_only ? (
+                      <View className="h-10 rounded-xl bg-slate-900/60 border border-slate-700 items-center justify-center">
+                        <Text className="text-slate-300 font-bold text-xs">BW</Text>
+                      </View>
+                    ) : (
+                      <TextInput
+                        className={`h-10 rounded-xl px-1 py-0 text-center font-bold text-sm border ${
+                          isDone
+                            ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
+                            : 'bg-slate-900 text-white border-slate-700'
+                        }`}
+                        style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                        keyboardType="numeric"
+                        placeholder={groupEx.is_unilateral ? 'lbs ea' : 'lbs'}
+                        placeholderTextColor="#475569"
+                        value={setData.weight}
+                        onChangeText={(v) => onChangeWeight(originalExIdx, roundIdx, v)}
+                        editable={!isDone}
+                        selectTextOnFocus
+                      />
+                    )}
+                  </View>
+
+                  {/* Reps Input */}
+                  <View className="w-14 px-0.5 justify-center">
+                    <TextInput
+                      className={`h-10 rounded-xl px-1 py-0 text-center font-bold text-sm border ${
+                        isDone
+                          ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
+                          : 'bg-slate-900 text-white border-slate-700'
+                      }`}
+                      style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                      keyboardType="numeric"
+                      placeholder="reps"
+                      placeholderTextColor="#475569"
+                      value={setData.reps}
+                      onChangeText={(v) => onChangeReps(originalExIdx, roundIdx, v)}
+                      editable={!isDone}
+                      selectTextOnFocus
+                    />
+                  </View>
+
+                  {/* Tap-to-Cycle RIR Pill */}
+                  <View className="w-10 px-0.5 justify-center items-center">
+                    <TouchableOpacity
+                      onPress={() => onCycleRir(originalExIdx, roundIdx)}
+                      activeOpacity={0.7}
+                      className={`h-10 w-full rounded-xl items-center justify-center border ${
+                        setData.rir !== null && setData.rir !== undefined
+                          ? 'bg-indigo-500/20 border-indigo-500/40'
+                          : 'bg-slate-900 border-slate-700'
+                      }`}
+                    >
+                      <Text
+                        className={`font-bold text-xs ${
+                          setData.rir !== null && setData.rir !== undefined
+                            ? 'text-indigo-200'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {formatRirLabel(setData.rir)}
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  {/* Done Toggle Button */}
+                  <View className="w-10 items-end justify-center pl-0.5">
+                    <TouchableOpacity
+                      onPress={() => onToggleSetComplete(originalExIdx, roundIdx)}
+                      className={`w-9 h-9 rounded-xl items-center justify-center border ${
+                        isDone
+                          ? 'bg-emerald-500 border-emerald-400'
+                          : 'bg-slate-900 border-slate-700'
+                      }`}
+                    >
+                      {isDone ? (
+                        <Check color="white" size={18} strokeWidth={3} />
+                      ) : (
+                        <View className="w-2.5 h-2.5 rounded-sm bg-slate-600" />
+                      )}
+                    </TouchableOpacity>
+                  </View>
+                </View>
+
+                {/* Connector arrow between exercises inside the same round */}
+                {subIdx < groupItems.length - 1 && (
+                  <View className="items-center my-1.5 flex-row justify-center">
+                    <View className="h-[1px] bg-indigo-500/20 flex-1 mr-2" />
+                    <View className="bg-indigo-950 px-2 py-0.5 rounded-full border border-indigo-500/30 flex-row items-center">
+                      <ArrowDown color="#818cf8" size={10} className="mr-1" />
+                      <Text className="text-indigo-300 text-[9px] font-bold uppercase tracking-wider">
+                        Superset Next
+                      </Text>
+                    </View>
+                    <View className="h-[1px] bg-indigo-500/20 flex-1 ml-2" />
+                  </View>
+                )}
+              </View>
+            );
+          })}
+        </>
+      )}
+
+      {/* Round Completion / Recovery status footer */}
+      {isRoundComplete && (
+        <View className="mt-2.5 pt-2 border-t border-emerald-500/20 flex-row items-center justify-between">
+          <View className="flex-row items-center">
+            <CheckCircle2 color="#34d399" size={13} className="mr-1.5" />
+            <Text className="text-emerald-300 text-xs font-semibold">
+              Round {roundNumber} Completed
+            </Text>
+          </View>
+          <Text className="text-emerald-400 text-[11px] font-mono font-medium">
+            {roundRestDuration}s Recovery
+          </Text>
+        </View>
+      )}
+    </View>
+  );
 }
 
 export default function ActiveWorkoutScreen() {
@@ -768,6 +1272,104 @@ export default function ActiveWorkoutScreen() {
     } else if (cancelTimer) {
       setRestTimer(null, null, null);
     }
+  };
+
+  // Atomic batched toggle for unified single-check superset rounds (supersetTransitionSeconds === 0)
+  const handleToggleSupersetRound = (supersetId: string, roundIndex: number) => {
+    const latestExercises =
+      useActiveWorkoutStore.getState().draft?.workoutExercises ?? workoutExercises;
+    const groupExercises = latestExercises.filter(
+      (ex) => ex.superset_id === supersetId && Boolean(ex.sets[roundIndex])
+    );
+    if (groupExercises.length === 0) return;
+
+    const slotsInRound = groupExercises.map((ex) => ex.sets[roundIndex]);
+    const isCurrentlyCompleted = isUnifiedSupersetRoundComplete(slotsInRound);
+
+    if (isCurrentlyCompleted) {
+      updateWorkoutExercises((prev) =>
+        prev.map((ex) => {
+          if (ex.superset_id !== supersetId || !ex.sets[roundIndex]) return ex;
+
+          const nextSets = ex.sets.map((s, si) =>
+            si === roundIndex ? { ...s, is_completed: false } : s
+          );
+          const nextTargets = recomputeAutoTargets(ex, nextSets, maxDumbbellWeightLbs);
+
+          return {
+            ...ex,
+            sets: nextSets,
+            ...nextTargets,
+          };
+        })
+      );
+      return;
+    }
+
+    const hasAnyPositiveReps = slotsInRound.some((s) => (parseInt(s.reps, 10) || 0) > 0);
+
+    updateWorkoutExercises((prev) =>
+      prev.map((ex) => {
+        if (ex.superset_id !== supersetId || !ex.sets[roundIndex]) return ex;
+
+        const targetSet = ex.sets[roundIndex];
+        const parsedReps = parseInt(targetSet.reps, 10) || 0;
+        const shouldCompleteSlot = hasAnyPositiveReps ? parsedReps > 0 : true;
+        const isNewlyCompletedWorking =
+          shouldCompleteSlot &&
+          !targetSet.is_completed &&
+          (targetSet.set_type || 'normal') !== 'warmup';
+        const firstWorkingIdx = ex.sets.findIndex(
+          (s) => (s.set_type || 'normal') !== 'warmup'
+        );
+        const shouldCloneDown =
+          isNewlyCompletedWorking &&
+          firstWorkingIdx !== -1 &&
+          roundIndex === firstWorkingIdx;
+
+        const nextSets = ex.sets.map((s, si) => {
+          if (si === roundIndex) {
+            return { ...s, is_completed: shouldCompleteSlot };
+          }
+          if (
+            shouldCloneDown &&
+            si > firstWorkingIdx &&
+            !s.is_completed &&
+            (s.set_type || 'normal') !== 'warmup'
+          ) {
+            return {
+              ...s,
+              weight: targetSet.weight,
+              reps: targetSet.reps,
+            };
+          }
+          return s;
+        });
+
+        const nextTargets = recomputeAutoTargets(ex, nextSets, maxDumbbellWeightLbs);
+
+        return {
+          ...ex,
+          sets: nextSets,
+          ...nextTargets,
+        };
+      })
+    );
+
+    if (hapticsEnabled) {
+      try {
+        Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+      } catch {}
+    }
+
+    const durationToSet = lockRestTimerToDefault
+      ? defaultRestSeconds || 60
+      : Math.max(
+          ...groupExercises.map((e) =>
+            getEffectiveRestSeconds(e.default_rest_timer_seconds)
+          )
+        );
+    setRestTimer(Date.now() + durationToSet * 1000, durationToSet, 'Rest Timer');
   };
 
   // Guardrail #1: Auto-clone from the first working set (never overwrite working sets from warmup edits)
@@ -1595,256 +2197,24 @@ export default function ActiveWorkoutScreen() {
                   </View>
 
                   {/* Superset Rounds */}
-                  {Array.from({ length: maxRounds }).map((_, roundIdx) => {
-                    const roundNumber = roundIdx + 1;
-                    const roundExercises = groupItems.filter((item) => Boolean(item.ex.sets[roundIdx]));
-                    const isRoundComplete =
-                      roundExercises.length > 0 &&
-                      roundExercises.every((item) => item.ex.sets[roundIdx]?.is_completed);
-
-                    return (
-                      <View
-                        key={`round_${sId}_${roundNumber}`}
-                        className={`p-3.5 rounded-2xl border mb-4 ${
-                          isRoundComplete
-                            ? 'bg-emerald-950/20 border-emerald-500/30'
-                            : 'bg-slate-900 border-slate-800'
-                        }`}
-                      >
-                        {/* Round Header Bar */}
-                        <View className="flex-row justify-between items-center mb-3 pb-2 border-b border-slate-800/80">
-                          <View className="flex-row items-center">
-                            <View
-                              className={`w-6 h-6 rounded-full items-center justify-center mr-2 ${
-                                isRoundComplete ? 'bg-emerald-500/20' : 'bg-indigo-600/30'
-                              }`}
-                            >
-                              <Text
-                                className={`font-black text-xs ${
-                                  isRoundComplete ? 'text-emerald-400' : 'text-indigo-300'
-                                }`}
-                              >
-                                {roundNumber}
-                              </Text>
-                            </View>
-                            <Text className="text-white font-extrabold text-sm tracking-wide">
-                              ROUND {roundNumber}
-                            </Text>
-                          </View>
-
-                          {isRoundComplete ? (
-                            <View className="bg-emerald-500/20 px-2.5 py-0.5 rounded-full border border-emerald-500/30 flex-row items-center">
-                              <CheckCircle2 color="#34d399" size={12} className="mr-1" />
-                              <Text className="text-emerald-300 text-[11px] font-bold">Round Completed</Text>
-                            </View>
-                          ) : (
-                            <View className="bg-slate-800 px-2.5 py-0.5 rounded-full border border-slate-700">
-                              <Text className="text-slate-400 text-[11px] font-medium">In Progress</Text>
-                            </View>
-                          )}
-                        </View>
-
-                        {/* Column Subheaders */}
-                        <View className="flex-row items-center px-1 mb-1.5">
-                          <Text className="flex-1 text-slate-500 text-[11px] font-bold uppercase tracking-wider">
-                            Exercise / Prev
-                          </Text>
-                          <Text className="w-16 text-slate-500 text-[11px] font-bold text-center uppercase tracking-wider">
-                            {anyGroupUnilateral ? 'Load (ea)' : 'Load'}
-                          </Text>
-                          <Text className="w-14 text-slate-500 text-[11px] font-bold text-center uppercase tracking-wider">
-                            Reps
-                          </Text>
-                          <Text className="w-10 text-slate-500 text-[11px] font-bold text-center uppercase tracking-wider">
-                            RIR
-                          </Text>
-                          <Text className="w-10 text-slate-500 text-[11px] font-bold text-right uppercase tracking-wider">
-                            Done
-                          </Text>
-                        </View>
-
-                        {/* Exercise Rows within this Round */}
-                        {groupItems.map((item, subIdx) => {
-                          const groupEx = item.ex;
-                          const originalExIdx = item.originalIndex;
-                          const setData = groupEx.sets[roundIdx];
-                          if (!setData) return null;
-
-                          const tag = `${letter}${groupEx.superset_order || subIdx + 1}`;
-                          const isDone = setData.is_completed;
-                          const activeSetType: SetType = setData.set_type || 'normal';
-                          const typeBadgeMeta = getSetTypeBadgeMeta(activeSetType, tag);
-                          const tagDisplayLabel =
-                            activeSetType === 'normal' ? tag : `${typeBadgeMeta.label}•${tag}`;
-                          const prevSummary = setData.prev_performance || groupEx.prev_performance || '—';
-
-                          return (
-                            <View key={`ex_${originalExIdx}_set_${roundIdx}`}>
-                              <View
-                                className={`py-2 px-2 rounded-xl border flex-row items-center ${
-                                  isDone
-                                    ? activeSetType === 'warmup'
-                                      ? 'bg-amber-950/20 border-amber-500/40'
-                                      : 'bg-emerald-950/30 border-emerald-500/40'
-                                    : activeSetType === 'warmup'
-                                    ? 'bg-slate-800/80 border-amber-500/30'
-                                    : 'bg-slate-800/80 border-slate-700/60'
-                                }`}
-                              >
-                                {/* Left Exercise Info & Tap-to-Cycle Type Tag */}
-                                <View className="flex-1 mr-1.5 justify-center">
-                                  <View className="flex-row items-center mb-0.5">
-                                    <TouchableOpacity
-                                      onPress={() => handleCycleSetType(originalExIdx, roundIdx)}
-                                      activeOpacity={0.7}
-                                      className={`px-1.5 py-0.5 rounded mr-1.5 ${
-                                        activeSetType === 'normal'
-                                          ? 'bg-indigo-500/30 border border-indigo-500/50'
-                                          : typeBadgeMeta.containerClass
-                                      }`}
-                                    >
-                                      <Text
-                                        className={`font-mono font-bold text-[10px] ${
-                                          activeSetType === 'normal'
-                                            ? 'text-indigo-300'
-                                            : typeBadgeMeta.textClass
-                                        }`}
-                                      >
-                                        {tagDisplayLabel}
-                                      </Text>
-                                    </TouchableOpacity>
-                                    <Text className="text-white font-bold text-xs flex-shrink" numberOfLines={1}>
-                                      {groupEx.name}
-                                    </Text>
-                                    {groupEx.is_unilateral && (
-                                      <View className="bg-cyan-500/20 px-1 py-0.5 rounded ml-1 border border-cyan-500/40">
-                                        <Text className="text-cyan-300 text-[8px] font-extrabold">EA</Text>
-                                      </View>
-                                    )}
-                                  </View>
-                                  <Text className="text-slate-400 text-[11px] pl-0.5" numberOfLines={1}>
-                                    {prevSummary}
-                                  </Text>
-                                </View>
-
-                                {/* Weight Input */}
-                                <View className="w-16 px-0.5 justify-center">
-                                  {groupEx.is_bodyweight_only ? (
-                                    <View className="h-10 rounded-xl bg-slate-900/60 border border-slate-700 items-center justify-center">
-                                      <Text className="text-slate-300 font-bold text-xs">BW</Text>
-                                    </View>
-                                  ) : (
-                                    <TextInput
-                                      className={`h-10 rounded-xl px-1 py-0 text-center font-bold text-sm border ${
-                                        isDone
-                                          ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
-                                          : 'bg-slate-900 text-white border-slate-700'
-                                      }`}
-                                      style={{ textAlignVertical: 'center', includeFontPadding: false }}
-                                      keyboardType="numeric"
-                                      placeholder={groupEx.is_unilateral ? 'lbs ea' : 'lbs'}
-                                      placeholderTextColor="#475569"
-                                      value={setData.weight}
-                                      onChangeText={(v) => handleChangeWeight(originalExIdx, roundIdx, v)}
-                                      editable={!isDone}
-                                      selectTextOnFocus
-                                    />
-                                  )}
-                                </View>
-
-                                {/* Reps Input */}
-                                <View className="w-14 px-0.5 justify-center">
-                                  <TextInput
-                                    className={`h-10 rounded-xl px-1 py-0 text-center font-bold text-sm border ${
-                                      isDone
-                                        ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
-                                        : 'bg-slate-900 text-white border-slate-700'
-                                    }`}
-                                    style={{ textAlignVertical: 'center', includeFontPadding: false }}
-                                    keyboardType="numeric"
-                                    placeholder="reps"
-                                    placeholderTextColor="#475569"
-                                    value={setData.reps}
-                                    onChangeText={(v) => handleChangeReps(originalExIdx, roundIdx, v)}
-                                    editable={!isDone}
-                                    selectTextOnFocus
-                                  />
-                                </View>
-
-                                {/* Tap-to-Cycle RIR Pill */}
-                                <View className="w-10 px-0.5 justify-center items-center">
-                                  <TouchableOpacity
-                                    onPress={() => handleCycleRir(originalExIdx, roundIdx)}
-                                    activeOpacity={0.7}
-                                    className={`h-10 w-full rounded-xl items-center justify-center border ${
-                                      setData.rir !== null && setData.rir !== undefined
-                                        ? 'bg-indigo-500/20 border-indigo-500/40'
-                                        : 'bg-slate-900 border-slate-700'
-                                    }`}
-                                  >
-                                    <Text
-                                      className={`font-bold text-xs ${
-                                        setData.rir !== null && setData.rir !== undefined
-                                          ? 'text-indigo-200'
-                                          : 'text-slate-500'
-                                      }`}
-                                    >
-                                      {formatRirLabel(setData.rir)}
-                                    </Text>
-                                  </TouchableOpacity>
-                                </View>
-
-                                {/* Done Toggle Button */}
-                                <View className="w-10 items-end justify-center pl-0.5">
-                                  <TouchableOpacity
-                                    onPress={() => handleToggleSetComplete(originalExIdx, roundIdx)}
-                                    className={`w-9 h-9 rounded-xl items-center justify-center border ${
-                                      isDone
-                                        ? 'bg-emerald-500 border-emerald-400'
-                                        : 'bg-slate-900 border-slate-700'
-                                    }`}
-                                  >
-                                    {isDone ? (
-                                      <Check color="white" size={18} strokeWidth={3} />
-                                    ) : (
-                                      <View className="w-2.5 h-2.5 rounded-sm bg-slate-600" />
-                                    )}
-                                  </TouchableOpacity>
-                                </View>
-                              </View>
-
-                              {/* Connector arrow between exercises inside the same round */}
-                              {subIdx < groupItems.length - 1 && (
-                                <View className="items-center my-1.5 flex-row justify-center">
-                                  <View className="h-[1px] bg-indigo-500/20 flex-1 mr-2" />
-                                  <View className="bg-indigo-950 px-2 py-0.5 rounded-full border border-indigo-500/30 flex-row items-center">
-                                    <ArrowDown color="#818cf8" size={10} className="mr-1" />
-                                    <Text className="text-indigo-300 text-[9px] font-bold uppercase tracking-wider">
-                                      Superset Next
-                                    </Text>
-                                  </View>
-                                  <View className="h-[1px] bg-indigo-500/20 flex-1 ml-2" />
-                                </View>
-                              )}
-                            </View>
-                          );
-                        })}
-
-                        {/* Round Completion / Recovery status footer */}
-                        {isRoundComplete && (
-                          <View className="mt-2.5 pt-2 border-t border-emerald-500/20 flex-row items-center justify-between">
-                            <View className="flex-row items-center">
-                              <CheckCircle2 color="#34d399" size={13} className="mr-1.5" />
-                              <Text className="text-emerald-300 text-xs font-semibold">Round {roundNumber} Completed</Text>
-                            </View>
-                            <Text className="text-emerald-400 text-[11px] font-mono font-medium">
-                              {roundRestDuration}s Recovery
-                            </Text>
-                          </View>
-                        )}
-                      </View>
-                    );
-                  })}
+                  {Array.from({ length: maxRounds }).map((_, roundIdx) => (
+                    <SupersetRoundCard
+                      key={`round_${sId}_${roundIdx + 1}`}
+                      supersetId={sId}
+                      letter={letter}
+                      roundIdx={roundIdx}
+                      roundRestDuration={roundRestDuration}
+                      anyGroupUnilateral={anyGroupUnilateral}
+                      isUnifiedSupersetMode={supersetTransitionSeconds === 0}
+                      groupItems={groupItems}
+                      onToggleRound={handleToggleSupersetRound}
+                      onToggleSetComplete={handleToggleSetComplete}
+                      onChangeWeight={handleChangeWeight}
+                      onChangeReps={handleChangeReps}
+                      onCycleSetType={handleCycleSetType}
+                      onCycleRir={handleCycleRir}
+                    />
+                  ))}
 
                   {/* Add / Remove Trailing Uncompleted Superset Round Buttons */}
                   <View className="flex-row gap-2 mb-4">
