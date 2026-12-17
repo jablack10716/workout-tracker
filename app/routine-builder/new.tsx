@@ -25,6 +25,7 @@ import {
   evaluateSplitDayGuardrails,
   getSupersetEquipmentTip,
 } from '../../src/utils/supersetSynergy';
+import { isMissingColumnError } from '../../src/utils/schemaErrors';
 import {
   X,
   Plus,
@@ -44,15 +45,38 @@ import {
   Clock,
 } from 'lucide-react-native';
 
-function isMissingColumnError(err: any, colNames: string[]): boolean {
-  const haystack = `${err?.message || ''} ${err?.details || ''} ${err?.hint || ''}`.toLowerCase();
-  if (haystack.includes('schema cache')) return true;
-  return colNames.some((col) => haystack.includes(col.toLowerCase()));
-}
-
 function isLegacyEnumError(err: any): boolean {
   const haystack = `${err?.message || ''} ${err?.details || ''} ${err?.code || ''}`.toLowerCase();
   return haystack.includes('invalid input value for enum') || haystack.includes('22p02');
+}
+
+function normalizeDaySupersetExercises<T extends { superset_id?: string | null; superset_order?: number }>(
+  exercises: T[]
+): T[] {
+  const counts = new Map<string, number>();
+  for (const ex of exercises) {
+    if (ex.superset_id) {
+      counts.set(ex.superset_id, (counts.get(ex.superset_id) || 0) + 1);
+    }
+  }
+  const orderCounters = new Map<string, number>();
+  return exercises.map((ex) => {
+    const sId = ex.superset_id;
+    if (!sId || (counts.get(sId) || 0) < 2) {
+      return {
+        ...ex,
+        superset_id: null,
+        superset_order: 1,
+      };
+    }
+    const nextOrder = (orderCounters.get(sId) || 0) + 1;
+    orderCounters.set(sId, nextOrder);
+    return {
+      ...ex,
+      superset_id: sId,
+      superset_order: nextOrder,
+    };
+  });
 }
 
 function getDefaultDayName(dayNumber: number, totalDays: number): string {
@@ -372,37 +396,39 @@ export default function RoutineBuilderScreen() {
             id: rd?.id,
             day_number: dayNum,
             name: rd?.name?.trim() || getDefaultDayName(dayNum, cleanSplitCount),
-            exercises: rawExercises.map((re: any) => {
-              const exObj = re.exercises || {};
-              const rawMax = Number(re.target_rep_max ?? re.target_reps ?? 12);
-              const cleanMax = Number.isFinite(rawMax) && rawMax >= 1 ? rawMax : 12;
-              const rawMin = Number(re.target_rep_min ?? re.target_reps ?? Math.min(8, cleanMax));
-              const cleanMin = Number.isFinite(rawMin) && rawMin >= 1 ? Math.min(rawMin, cleanMax) : cleanMax;
+            exercises: normalizeDaySupersetExercises(
+              rawExercises.map((re: any) => {
+                const exObj = re.exercises || {};
+                const rawMax = Number(re.target_rep_max ?? re.target_reps ?? 12);
+                const cleanMax = Number.isFinite(rawMax) && rawMax >= 1 ? rawMax : 12;
+                const rawMin = Number(re.target_rep_min ?? re.target_reps ?? Math.min(8, cleanMax));
+                const cleanMin = Number.isFinite(rawMin) && rawMin >= 1 ? Math.min(rawMin, cleanMax) : cleanMax;
 
-              return {
-                exercise_id: re.exercise_id || exObj.id,
-                name: exObj.name || 'Exercise',
-                planned_sets: re.planned_sets ?? 3,
-                target_reps: cleanMax,
-                target_rep_min: cleanMin,
-                target_rep_max: cleanMax,
-                target_weight:
-                  re.target_weight !== null && re.target_weight !== undefined
-                    ? Number(re.target_weight)
-                    : null,
-                is_bodyweight_only: Boolean(exObj.is_bodyweight_only),
-                is_unilateral: Boolean(exObj.is_unilateral),
-                equipment: resolveExerciseEquipment(exObj),
-                default_rest_timer_seconds:
-                  Number(exObj.default_rest_timer_seconds) || defaultRestSeconds || 60,
-                muscle_groups: (exObj.exercise_muscle_groups || []).map((m: any) => ({
-                  ...m,
-                  muscle_group: String(normalizeMuscleGroup(m.muscle_group)),
-                })),
-                superset_id: re.superset_id || null,
-                superset_order: re.superset_order || 1,
-              };
-            }),
+                return {
+                  exercise_id: re.exercise_id || exObj.id,
+                  name: exObj.name || 'Exercise',
+                  planned_sets: re.planned_sets ?? 3,
+                  target_reps: cleanMax,
+                  target_rep_min: cleanMin,
+                  target_rep_max: cleanMax,
+                  target_weight:
+                    re.target_weight !== null && re.target_weight !== undefined
+                      ? Number(re.target_weight)
+                      : null,
+                  is_bodyweight_only: Boolean(exObj.is_bodyweight_only),
+                  is_unilateral: Boolean(exObj.is_unilateral),
+                  equipment: resolveExerciseEquipment(exObj),
+                  default_rest_timer_seconds:
+                    Number(exObj.default_rest_timer_seconds) || defaultRestSeconds || 60,
+                  muscle_groups: (exObj.exercise_muscle_groups || []).map((m: any) => ({
+                    ...m,
+                    muscle_group: String(normalizeMuscleGroup(m.muscle_group)),
+                  })),
+                  superset_id: re.superset_id || null,
+                  superset_order: Number(re.superset_order) || 1,
+                };
+              })
+            ),
           });
         }
 
@@ -645,26 +671,26 @@ export default function RoutineBuilderScreen() {
   // Link exercise with adjacent exercise into a superset
   const handleLinkWithNext = (dayIdx: number, exIdx: number) => {
     setDays((prevDays) => {
+      const sourceDay = prevDays[dayIdx];
+      if (!sourceDay || exIdx >= sourceDay.exercises.length - 1) return prevDays;
+
       const copy = [...prevDays];
-      const dayExercises = copy[dayIdx].exercises;
-      if (exIdx >= dayExercises.length - 1) return prevDays;
+      const dayExercises = sourceDay.exercises.map((e) => ({ ...e }));
 
       const currentEx = dayExercises[exIdx];
       const nextEx = dayExercises[exIdx + 1];
+      const targetSupersetId =
+        currentEx.superset_id ||
+        nextEx.superset_id ||
+        `ss_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
 
-      const targetSupersetId = currentEx.superset_id || nextEx.superset_id || `ss_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      dayExercises[exIdx] = { ...currentEx, superset_id: targetSupersetId };
+      dayExercises[exIdx + 1] = { ...nextEx, superset_id: targetSupersetId };
 
-      currentEx.superset_id = targetSupersetId;
-      nextEx.superset_id = targetSupersetId;
-
-      // Re-index superset_order for all exercises in this superset
-      let orderCounter = 1;
-      dayExercises.forEach((e) => {
-        if (e.superset_id === targetSupersetId) {
-          e.superset_order = orderCounter++;
-        }
-      });
-
+      copy[dayIdx] = {
+        ...sourceDay,
+        exercises: normalizeDaySupersetExercises(dayExercises),
+      };
       return copy;
     });
   };
@@ -672,31 +698,18 @@ export default function RoutineBuilderScreen() {
   // Unlink an exercise from a superset
   const handleUnlinkExercise = (dayIdx: number, exIdx: number) => {
     setDays((prevDays) => {
+      const sourceDay = prevDays[dayIdx];
+      if (!sourceDay || !sourceDay.exercises[exIdx]?.superset_id) return prevDays;
+
       const copy = [...prevDays];
-      const dayExercises = copy[dayIdx].exercises;
-      const targetSupersetId = dayExercises[exIdx].superset_id;
+      const dayExercises = sourceDay.exercises.map((e, idx) =>
+        idx === exIdx ? { ...e, superset_id: null, superset_order: 1 } : { ...e }
+      );
 
-      if (!targetSupersetId) return prevDays;
-
-      dayExercises[exIdx].superset_id = null;
-      dayExercises[exIdx].superset_order = 1;
-
-      // Check remaining exercises in this superset
-      const remaining = dayExercises.filter(e => e.superset_id === targetSupersetId);
-      if (remaining.length === 1) {
-        // If only 1 remains, convert it back to standalone
-        remaining[0].superset_id = null;
-        remaining[0].superset_order = 1;
-      } else {
-        // Re-index orders
-        let orderCounter = 1;
-        dayExercises.forEach((e) => {
-          if (e.superset_id === targetSupersetId) {
-            e.superset_order = orderCounter++;
-          }
-        });
-      }
-
+      copy[dayIdx] = {
+        ...sourceDay,
+        exercises: normalizeDaySupersetExercises(dayExercises),
+      };
       return copy;
     });
   };
@@ -704,27 +717,18 @@ export default function RoutineBuilderScreen() {
   // Remove exercise from active day
   const handleRemoveExercise = (dayIdx: number, exIdx: number) => {
     setDays((prevDays) => {
+      const sourceDay = prevDays[dayIdx];
+      if (!sourceDay || exIdx < 0 || exIdx >= sourceDay.exercises.length) return prevDays;
+
       const copy = [...prevDays];
-      const dayExercises = copy[dayIdx].exercises;
-      const targetSupersetId = dayExercises[exIdx].superset_id;
+      const dayExercises = sourceDay.exercises
+        .filter((_, idx) => idx !== exIdx)
+        .map((e) => ({ ...e }));
 
-      dayExercises.splice(exIdx, 1);
-
-      if (targetSupersetId) {
-        const remaining = dayExercises.filter(e => e.superset_id === targetSupersetId);
-        if (remaining.length === 1) {
-          remaining[0].superset_id = null;
-          remaining[0].superset_order = 1;
-        } else {
-          let orderCounter = 1;
-          dayExercises.forEach((e) => {
-            if (e.superset_id === targetSupersetId) {
-              e.superset_order = orderCounter++;
-            }
-          });
-        }
-      }
-
+      copy[dayIdx] = {
+        ...sourceDay,
+        exercises: normalizeDaySupersetExercises(dayExercises),
+      };
       return copy;
     });
   };
@@ -867,7 +871,7 @@ export default function RoutineBuilderScreen() {
     return volumes;
   }, [days]);
 
-  // Helper to insert routine_exercises rows with graceful PostgREST schema-cache fallbacks
+  // Helper to insert routine_exercises rows with column-precise PostgREST schema-cache fallbacks
   const insertDayExercisesWithFallback = async (
     exerciseRows: Array<{
       routine_day_id: string;
@@ -881,55 +885,58 @@ export default function RoutineBuilderScreen() {
       superset_id: string | null;
       superset_order: number;
     }>
-  ) => {
-    if (exerciseRows.length === 0) return;
+  ): Promise<{ supersetDropped: boolean }> => {
+    if (exerciseRows.length === 0) return { supersetDropped: false };
 
-    const { error: exErr } = await supabase.from('routine_exercises').insert(exerciseRows);
-    if (!exErr) return;
+    let omitRepRange = false;
+    let omitSuperset = false;
 
-    // Tier 2 fallback: omit Migration #8 rep-range columns if remote schema cache lags
-    if (isMissingColumnError(exErr, ['target_rep_min', 'target_rep_max'])) {
-      const withoutRepRangeRows = exerciseRows.map(
-        ({ target_rep_min, target_rep_max, ...rest }) => rest
-      );
-      const { error: tier2Err } = await supabase
-        .from('routine_exercises')
-        .insert(withoutRepRangeRows);
-      if (!tier2Err) return;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const payload = exerciseRows.map((row) => {
+        const nextRow: Record<string, any> = {
+          routine_day_id: row.routine_day_id,
+          exercise_id: row.exercise_id,
+          order_index: row.order_index,
+          planned_sets: row.planned_sets,
+          target_reps: row.target_reps,
+          target_weight: row.target_weight,
+        };
+        if (!omitRepRange) {
+          nextRow.target_rep_min = row.target_rep_min;
+          nextRow.target_rep_max = row.target_rep_max;
+        }
+        if (!omitSuperset) {
+          nextRow.superset_id = row.superset_id;
+          nextRow.superset_order = row.superset_order;
+        }
+        return nextRow;
+      });
 
-      if (isMissingColumnError(tier2Err, ['superset_id', 'superset_order'])) {
-        const baseRows = withoutRepRangeRows.map(
-          ({ superset_id, superset_order, ...rest }) => rest
-        );
-        const { error: tier3Err } = await supabase.from('routine_exercises').insert(baseRows);
-        if (tier3Err) throw tier3Err;
-        return;
+      const { error } = await supabase.from('routine_exercises').insert(payload);
+      if (!error) {
+        return {
+          supersetDropped:
+            omitSuperset && exerciseRows.some((r) => Boolean(r.superset_id)),
+        };
       }
-      throw tier2Err;
+
+      if (!omitRepRange && isMissingColumnError(error, ['target_rep_min', 'target_rep_max'])) {
+        omitRepRange = true;
+        continue;
+      }
+
+      if (!omitSuperset && isMissingColumnError(error, ['superset_id', 'superset_order'])) {
+        omitSuperset = true;
+        continue;
+      }
+
+      throw error;
     }
 
-    // Fallback: omit superset columns if remote DB lags older migration
-    if (isMissingColumnError(exErr, ['superset_id', 'superset_order'])) {
-      const withoutSupersetRows = exerciseRows.map(
-        ({ superset_id, superset_order, ...rest }) => rest
-      );
-      const { error: fallbackErr } = await supabase
-        .from('routine_exercises')
-        .insert(withoutSupersetRows);
-      if (!fallbackErr) return;
-
-      if (isMissingColumnError(fallbackErr, ['target_rep_min', 'target_rep_max'])) {
-        const baseRows = withoutSupersetRows.map(
-          ({ target_rep_min, target_rep_max, ...rest }) => rest
-        );
-        const { error: tier3Err } = await supabase.from('routine_exercises').insert(baseRows);
-        if (tier3Err) throw tier3Err;
-        return;
-      }
-      throw fallbackErr;
-    }
-
-    throw exErr;
+    return {
+      supersetDropped:
+        omitSuperset && exerciseRows.some((r) => Boolean(r.superset_id)),
+    };
   };
 
   // Save Routine to Supabase (Supports FK-safe Create & Edit)
@@ -1020,6 +1027,7 @@ export default function RoutineBuilderScreen() {
       }
 
       // 2. FK-Safe Routine Days & Exercises persistence
+      let anySupersetDropped = false;
       for (let i = 0; i < finalDays.length; i++) {
         const d = finalDays[i];
         const dayNumber = i + 1;
@@ -1102,7 +1110,8 @@ export default function RoutineBuilderScreen() {
         }
 
         if (d.exercises && d.exercises.length > 0) {
-          const exerciseRows = d.exercises.map((ex, idx) => {
+          const normalizedDayExercises = normalizeDaySupersetExercises(d.exercises);
+          const exerciseRows = normalizedDayExercises.map((ex, idx) => {
             const rawSets = parseInt(String(ex.planned_sets), 10);
             const rawMaxReps = parseInt(String(ex.target_rep_max ?? ex.target_reps), 10);
             const cleanMaxReps = isNaN(rawMaxReps) || rawMaxReps < 1 ? 12 : rawMaxReps;
@@ -1131,7 +1140,10 @@ export default function RoutineBuilderScreen() {
             };
           });
 
-          await insertDayExercisesWithFallback(exerciseRows);
+          const { supersetDropped } = await insertDayExercisesWithFallback(exerciseRows);
+          if (supersetDropped) {
+            anySupersetDropped = true;
+          }
         }
       }
 
@@ -1147,6 +1159,15 @@ export default function RoutineBuilderScreen() {
       }
 
       setLoading(false);
+      if (anySupersetDropped) {
+        const warnMsg =
+          'Routine saved, but superset grouping could not be saved because your database is missing superset columns (apply migration 5).';
+        if (Platform.OS === 'web') {
+          window.alert(warnMsg);
+        } else {
+          Alert.alert('Superset Grouping Warning', warnMsg);
+        }
+      }
       router.replace('/(tabs)/routines');
     } catch (err: any) {
       console.error('Save routine error:', err);

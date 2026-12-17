@@ -28,7 +28,7 @@
 
 ### Active Feature Flags
 - **Application Feature Flags:** **None** (`0` runtime flags, remote config providers, or feature-toggle modules).
-- **Runtime Schema Compatibility Fallbacks:** `app/routine-builder/new.tsx`, `app/exercises/[id].tsx`, `app/workout/active.tsx`, and `app/workout/complete.tsx` inspect PostgREST errors for missing column / `'schema cache'` / enum responses across Migrations 5, 7, 8, and 9 (`superset_id`, `superset_order`, `routine_days.name`, `target_rep_min`, `target_rep_max`, `set_type`, `rir`, `is_unilateral`, `equipment`, legacy enum translation via `buildLegacyMuscleGroupRows`) and select `exercises(*)` across reads so all screens degrade gracefully when connected to an unmigrated remote schema.
+- **Runtime Schema Compatibility Fallbacks:** `app/routine-builder/new.tsx`, `app/exercises/[id].tsx`, `app/workout/active.tsx`, and `app/workout/complete.tsx` use column-precise PostgREST/Postgres error detection (`src/utils/schemaErrors.ts` for `superset_id`, `superset_order`, `target_rep_min`, `target_rep_max`, `set_type`, `rir`, `routine_days.name`) plus enum/column checks (`is_unilateral`, `equipment`, `buildLegacyMuscleGroupRows`) so unrelated schema-cache errors never strip `superset_id`/`superset_order` (surfacing a warning if superset columns truly do not exist) and all screens select `exercises(*)` to degrade gracefully on unmigrated remote schemas.
 
 ### Environment Variables (Names & Purposes Only — No Secrets)
 

@@ -63,6 +63,7 @@ interface ActiveWorkoutStoreState {
   _hasHydrated: boolean;
   setHasHydrated: (hydrated: boolean) => void;
   initializeDraft: (draft: ActiveWorkoutDraft) => void;
+  patchDraft: (patch: Partial<ActiveWorkoutDraft>) => void;
   updateWorkoutExercises: (
     updater: (prev: ActiveWorkoutExercise[]) => ActiveWorkoutExercise[]
   ) => void;
@@ -86,6 +87,16 @@ export const useActiveWorkoutStore = create<ActiveWorkoutStoreState>()(
       _hasHydrated: false,
       setHasHydrated: (_hasHydrated) => set({ _hasHydrated }),
       initializeDraft: (draft) => set({ draft }),
+      patchDraft: (patch) =>
+        set((state) => {
+          if (!state.draft) return state;
+          return {
+            draft: {
+              ...state.draft,
+              ...patch,
+            },
+          };
+        }),
       updateWorkoutExercises: (updater) =>
         set((state) => {
           if (!state.draft) return state;

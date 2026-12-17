@@ -9,6 +9,7 @@ import {
   isWorkingCompletedSet,
   resolveExerciseEquipment,
 } from '../../src/utils/analyticsEngine';
+import { isMissingColumnError } from '../../src/utils/schemaErrors';
 import { Trophy, Flame, Dumbbell, Clock, ArrowRight, CheckCircle, AlertCircle, RefreshCw } from 'lucide-react-native';
 
 export default function WorkoutCompleteScreen() {
@@ -274,11 +275,7 @@ export default function WorkoutCompleteScreen() {
             .single();
 
           if (seErr) {
-            if (
-              seErr.message?.includes('superset_id') ||
-              seErr.details?.includes('superset_id') ||
-              seErr.message?.includes('schema cache')
-            ) {
+            if (isMissingColumnError(seErr, ['superset_id', 'superset_order'])) {
               const { data: fallbackSeData, error: fallbackSeErr } = await supabase
                 .from('session_exercises')
                 .insert([
@@ -329,13 +326,7 @@ export default function WorkoutCompleteScreen() {
         if (setRows.length > 0) {
           const { error: setsErr } = await supabase.from('session_sets').insert(setRows);
           if (setsErr) {
-            if (
-              setsErr.message?.includes('set_type') ||
-              setsErr.message?.includes('rir') ||
-              setsErr.message?.includes('schema cache') ||
-              setsErr.details?.includes('set_type') ||
-              setsErr.details?.includes('rir')
-            ) {
+            if (isMissingColumnError(setsErr, ['set_type', 'rir'])) {
               const legacyRows = setRows.map(({ set_type, rir, ...rest }: any) => rest);
               const { error: legacySetsErr } = await supabase.from('session_sets').insert(legacyRows);
               if (legacySetsErr) throw legacySetsErr;
@@ -352,12 +343,7 @@ export default function WorkoutCompleteScreen() {
             buildQuery: (p: Record<string, any>) => any
           ): Promise<{ rows: any[] | null; error: any }> => {
             const { data, error } = await buildQuery(payload).select('id');
-            if (
-              error &&
-              (error.message?.includes('target_rep_min') ||
-                error.message?.includes('target_rep_max') ||
-                error.message?.includes('schema cache'))
-            ) {
+            if (error && isMissingColumnError(error, ['target_rep_min', 'target_rep_max'])) {
               const { target_rep_min, target_rep_max, ...legacyPayload } = payload;
               if (Object.keys(legacyPayload).length === 0) {
                 return { rows: [], error: null };

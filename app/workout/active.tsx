@@ -55,6 +55,7 @@ import {
   resolveExerciseEquipment,
 } from '../../src/utils/analyticsEngine';
 import { getTargetRIR } from '../../src/utils/autoRegEngine';
+import { getSupersetSynergy } from '../../src/utils/supersetSynergy';
 import * as Haptics from 'expo-haptics';
 
 const KEEP_AWAKE_TAG = 'active-workout';
@@ -274,9 +275,208 @@ async function fetchExerciseHistoryMap(
   return exerciseHistoryMap;
 }
 
+function normalizeWorkoutSupersetGrouping(
+  exercises: ActiveWorkoutExercise[]
+): ActiveWorkoutExercise[] {
+  const counts = new Map<string, number>();
+  for (const ex of exercises) {
+    if (ex.superset_id) {
+      counts.set(ex.superset_id, (counts.get(ex.superset_id) || 0) + 1);
+    }
+  }
+
+  const orderMap = new Map<string, Map<number, number>>();
+  counts.forEach((cnt, sId) => {
+    if (cnt < 2) return;
+    const members = exercises
+      .map((ex, idx) => ({ idx, order: Number(ex.superset_order) || 1 }))
+      .filter(({ idx }) => exercises[idx].superset_id === sId)
+      .sort((a, b) => a.order - b.order || a.idx - b.idx);
+    const rankByIdx = new Map<number, number>();
+    members.forEach((m, pos) => rankByIdx.set(m.idx, pos + 1));
+    orderMap.set(sId, rankByIdx);
+  });
+
+  return exercises.map((ex, idx) => {
+    const sId = ex.superset_id;
+    if (!sId || (counts.get(sId) || 0) < 2) {
+      return {
+        ...ex,
+        superset_id: null,
+        superset_order: 1,
+      };
+    }
+    return {
+      ...ex,
+      superset_id: sId,
+      superset_order: orderMap.get(sId)?.get(idx) ?? (Number(ex.superset_order) || 1),
+    };
+  });
+}
+
+function buildWorkoutExercisesFromRoutineRows(
+  rawExercises: any[],
+  exerciseHistoryMap: Record<string, ExerciseHistoryEntry>,
+  prefsSnapshot: { defaultRestSeconds: number; maxDumbbellWeightLbs: number | null }
+): ActiveWorkoutExercise[] {
+  const fallbackRest = prefsSnapshot.defaultRestSeconds || 60;
+  const maxDbCap = prefsSnapshot.maxDumbbellWeightLbs;
+
+  const items: ActiveWorkoutExercise[] = rawExercises.map((re: any) => {
+    const exObj = re.exercises || {};
+    const exId = exObj.id || re.exercise_id;
+    const isBw = Boolean(exObj.is_bodyweight_only);
+    const isUni = Boolean(exObj.is_unilateral);
+    const eq = resolveExerciseEquipment(exObj);
+    const clampDb = (w: number) =>
+      eq === 'dumbbell' && maxDbCap && maxDbCap > 0 ? Math.min(w, maxDbCap) : w;
+    const plannedSetsCount = Math.max(1, Number(re.planned_sets) || 3);
+    const history = exerciseHistoryMap[exId];
+    const prescribedMaxReps = re.target_rep_max ?? re.target_reps ?? null;
+    const prescribedMinReps = re.target_rep_min ?? re.target_reps ?? null;
+
+    let baseWeight: string;
+    let baseReps: string;
+    let exPrevPerfSummary: string = '—';
+
+    if (
+      history &&
+      (history.nextTargetWeight !== null ||
+        history.nextTargetReps !== null ||
+        history.completedSets.length > 0)
+    ) {
+      const firstSet = history.completedSets[0];
+      const lastSet = history.completedSets[history.completedSets.length - 1];
+
+      if (isBw) {
+        baseWeight = '0';
+        baseReps =
+          history.nextTargetReps !== null
+            ? history.nextTargetReps.toString()
+            : lastSet?.reps?.toString() ||
+              firstSet?.reps?.toString() ||
+              prescribedMaxReps?.toString() ||
+              '10';
+        exPrevPerfSummary =
+          lastSet?.reps !== undefined && lastSet?.reps !== null
+            ? `BW × ${lastSet.reps}`
+            : firstSet?.reps !== undefined && firstSet?.reps !== null
+            ? `BW × ${firstSet.reps}`
+            : '—';
+      } else {
+        const resolvedWeight =
+          history.nextTargetWeight !== null
+            ? history.nextTargetWeight
+            : history.lastCompletedWeight ?? history.maxCompletedWeight ?? firstSet?.weight;
+
+        if (resolvedWeight !== null && resolvedWeight !== undefined) {
+          baseWeight = clampDb(Number(resolvedWeight)).toString();
+        } else if (re.target_weight) {
+          baseWeight = clampDb(Number(re.target_weight)).toString();
+        } else {
+          baseWeight = String(getDefaultStartingWeight(exObj, maxDbCap));
+        }
+
+        baseReps =
+          history.nextTargetReps !== null
+            ? history.nextTargetReps.toString()
+            : lastSet?.reps?.toString() ||
+              firstSet?.reps?.toString() ||
+              prescribedMaxReps?.toString() ||
+              '10';
+
+        if (lastSet && lastSet.weight !== null && lastSet.reps !== null) {
+          exPrevPerfSummary = `${lastSet.weight} lbs × ${lastSet.reps}`;
+        } else if (firstSet && firstSet.weight !== null && firstSet.reps !== null) {
+          exPrevPerfSummary = `${firstSet.weight} lbs × ${firstSet.reps}`;
+        } else if (re.target_weight) {
+          exPrevPerfSummary = `${re.target_weight} lbs × ${prescribedMaxReps || 10}`;
+        }
+      }
+    } else {
+      if (isBw) {
+        baseWeight = '0';
+        baseReps = prescribedMaxReps ? prescribedMaxReps.toString() : '10';
+        exPrevPerfSummary = '—';
+      } else {
+        baseWeight = re.target_weight
+          ? clampDb(Number(re.target_weight)).toString()
+          : String(getDefaultStartingWeight(exObj, maxDbCap));
+        baseReps = prescribedMaxReps ? prescribedMaxReps.toString() : '10';
+        exPrevPerfSummary = re.target_weight
+          ? `${re.target_weight} lbs × ${prescribedMaxReps || 10}`
+          : '—';
+      }
+    }
+
+    const initialSets: ActiveWorkoutSet[] = [];
+    for (let i = 1; i <= plannedSetsCount; i++) {
+      const prevSetData = history?.completedSets?.[i - 1];
+      const setWeight = baseWeight;
+      let setReps = baseReps;
+      let setPrevPerf = exPrevPerfSummary;
+
+      if (prevSetData) {
+        if (isBw) {
+          if (prevSetData.reps !== null && prevSetData.reps !== undefined) {
+            setReps = prevSetData.reps.toString();
+            setPrevPerf = `BW × ${prevSetData.reps}`;
+          }
+        } else {
+          if (prevSetData.reps !== null && prevSetData.reps !== undefined) {
+            setReps = prevSetData.reps.toString();
+          }
+          if (
+            prevSetData.weight !== null &&
+            prevSetData.weight !== undefined &&
+            prevSetData.reps !== null &&
+            prevSetData.reps !== undefined
+          ) {
+            setPrevPerf = `${prevSetData.weight} lbs × ${prevSetData.reps}`;
+          }
+        }
+      }
+
+      initialSets.push({
+        set_number: i,
+        weight: setWeight,
+        reps: setReps,
+        prev_performance: setPrevPerf,
+        is_completed: false,
+        set_type: 'normal',
+        rir: null,
+      });
+    }
+
+    return {
+      routine_exercise_id: re.id,
+      exercise_id: exId,
+      name: exObj.name || 'Exercise',
+      default_rest_timer_seconds: exObj.default_rest_timer_seconds || fallbackRest,
+      is_bodyweight_only: isBw,
+      is_unilateral: isUni,
+      equipment: eq,
+      prev_performance: exPrevPerfSummary,
+      next_target_weight: baseWeight,
+      is_target_weight_manually_edited: false,
+      next_target_reps: baseReps,
+      is_target_reps_manually_edited: false,
+      target_rep_min: prescribedMinReps,
+      target_rep_max: prescribedMaxReps,
+      is_swapped: false,
+      superset_id: re.superset_id || null,
+      superset_order: Number(re.superset_order) || 1,
+      sets: initialSets,
+    };
+  });
+
+  return normalizeWorkoutSupersetGrouping(items);
+}
+
 interface SupersetGroupItem {
   ex: ActiveWorkoutExercise;
   originalIndex: number;
+  slotTag: string;
 }
 
 interface SupersetRoundCardProps {
@@ -398,7 +598,7 @@ function SupersetRoundCard({
                 const setData = groupEx.sets[roundIdx];
                 if (!setData) return null;
 
-                const tag = `${letter}${groupEx.superset_order || subIdx + 1}`;
+                const tag = item.slotTag;
                 const activeSetType: SetType = setData.set_type || 'normal';
                 const typeBadgeMeta = getSetTypeBadgeMeta(activeSetType, tag);
                 const tagDisplayLabel =
@@ -408,68 +608,96 @@ function SupersetRoundCard({
                 const isSlotWarmup = activeSetType === 'warmup';
 
                 return (
-                  <View
-                    key={`ex_${originalExIdx}_set_${roundIdx}`}
-                    className={`px-2.5 py-2 ${
-                      subIdx > 0 ? 'border-t border-slate-800/60' : ''
-                    } ${
-                      isSlotWarmup
-                        ? isRoundComplete
-                          ? 'bg-amber-950/20'
-                          : 'bg-amber-950/10'
-                        : ''
-                    } ${isSlotSkipped ? 'opacity-50' : ''}`}
-                  >
-                    {/* Slot Header: Set Type Tag, Exercise Title, EA Badge, PREVIOUS */}
-                    <View className="flex-row items-center justify-between mb-1.5">
-                      <View className="flex-row items-center flex-1 mr-2">
-                        <TouchableOpacity
-                          onPress={() => onCycleSetType(originalExIdx, roundIdx)}
-                          activeOpacity={0.7}
-                          className={`px-1.5 py-0.5 rounded mr-1.5 ${
-                            activeSetType === 'normal'
-                              ? 'bg-indigo-500/30 border border-indigo-500/50'
-                              : typeBadgeMeta.containerClass
-                          }`}
-                        >
-                          <Text
-                            className={`font-mono font-bold text-[10px] ${
+                  <View key={`ex_${originalExIdx}_set_${roundIdx}`}>
+                    {subIdx > 0 && (
+                      <View className="border-t border-indigo-500/25 bg-indigo-950/35 px-2.5 py-1 flex-row items-center justify-center">
+                        <ArrowDown color="#818cf8" size={10} className="mr-1" />
+                        <Text className="text-indigo-300 text-[9px] font-bold uppercase tracking-wider">
+                          Paired • {tag}
+                        </Text>
+                      </View>
+                    )}
+                    <View
+                      className={`px-2.5 py-2 ${
+                        isSlotWarmup
+                          ? isRoundComplete
+                            ? 'bg-amber-950/20'
+                            : 'bg-amber-950/10'
+                          : ''
+                      } ${isSlotSkipped ? 'opacity-50' : ''}`}
+                    >
+                      {/* Slot Header: Set Type Tag, Exercise Title, Set #, EA Badge, PREVIOUS */}
+                      <View className="flex-row items-center justify-between mb-1.5">
+                        <View className="flex-row items-center flex-1 mr-2 min-w-0">
+                          <TouchableOpacity
+                            onPress={() => onCycleSetType(originalExIdx, roundIdx)}
+                            activeOpacity={0.7}
+                            className={`px-1.5 py-0.5 rounded mr-1.5 ${
                               activeSetType === 'normal'
-                                ? 'text-indigo-300'
-                                : typeBadgeMeta.textClass
+                                ? 'bg-indigo-500/30 border border-indigo-500/50'
+                                : typeBadgeMeta.containerClass
                             }`}
                           >
-                            {tagDisplayLabel}
+                            <Text
+                              className={`font-mono font-bold text-[10px] ${
+                                activeSetType === 'normal'
+                                  ? 'text-indigo-300'
+                                  : typeBadgeMeta.textClass
+                              }`}
+                            >
+                              {tagDisplayLabel}
+                            </Text>
+                          </TouchableOpacity>
+                          <Text
+                            className="text-white font-bold text-xs flex-shrink"
+                            numberOfLines={1}
+                          >
+                            {groupEx.name}
                           </Text>
-                        </TouchableOpacity>
+                          <Text className="text-slate-400 text-[10px] font-semibold ml-1.5 shrink-0">
+                            Set {roundNumber}
+                          </Text>
+                          {groupEx.is_unilateral && (
+                            <View className="bg-cyan-500/20 px-1 py-0.5 rounded ml-1 border border-cyan-500/40 shrink-0">
+                              <Text className="text-cyan-300 text-[8px] font-extrabold">EA</Text>
+                            </View>
+                          )}
+                        </View>
                         <Text
-                          className="text-white font-bold text-xs flex-shrink"
+                          className="text-slate-400 text-[10px] font-medium flex-shrink-0"
                           numberOfLines={1}
                         >
-                          {groupEx.name}
+                          {prevSummary}
                         </Text>
-                        {groupEx.is_unilateral && (
-                          <View className="bg-cyan-500/20 px-1 py-0.5 rounded ml-1 border border-cyan-500/40">
-                            <Text className="text-cyan-300 text-[8px] font-extrabold">EA</Text>
-                          </View>
-                        )}
                       </View>
-                      <Text
-                        className="text-slate-400 text-[10px] font-medium flex-shrink-0"
-                        numberOfLines={1}
-                      >
-                        {prevSummary}
-                      </Text>
-                    </View>
 
-                    {/* Slot Controls: Weight/BW, Reps, RIR */}
-                    <View className="flex-row items-center gap-1.5">
-                      <View className="flex-1 justify-center">
-                        {groupEx.is_bodyweight_only ? (
-                          <View className="h-9 rounded-lg bg-slate-900/60 border border-slate-700 items-center justify-center">
-                            <Text className="text-slate-300 font-bold text-xs">BW</Text>
-                          </View>
-                        ) : (
+                      {/* Slot Controls: Weight/BW, Reps, RIR */}
+                      <View className="flex-row items-center gap-1.5">
+                        <View className="flex-1 justify-center">
+                          {groupEx.is_bodyweight_only ? (
+                            <View className="h-9 rounded-lg bg-slate-900/60 border border-slate-700 items-center justify-center">
+                              <Text className="text-slate-300 font-bold text-xs">BW</Text>
+                            </View>
+                          ) : (
+                            <TextInput
+                              className={`h-9 rounded-lg px-1.5 py-0 text-center font-bold text-sm border ${
+                                isRoundComplete
+                                  ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
+                                  : 'bg-slate-900 text-white border-slate-700'
+                              }`}
+                              style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                              keyboardType="numeric"
+                              placeholder={groupEx.is_unilateral ? 'lbs ea' : 'lbs'}
+                              placeholderTextColor="#475569"
+                              value={setData.weight}
+                              onChangeText={(v) => onChangeWeight(originalExIdx, roundIdx, v)}
+                              editable={!isRoundComplete}
+                              selectTextOnFocus
+                            />
+                          )}
+                        </View>
+
+                        <View className="flex-1 justify-center">
                           <TextInput
                             className={`h-9 rounded-lg px-1.5 py-0 text-center font-bold text-sm border ${
                               isRoundComplete
@@ -478,54 +706,36 @@ function SupersetRoundCard({
                             }`}
                             style={{ textAlignVertical: 'center', includeFontPadding: false }}
                             keyboardType="numeric"
-                            placeholder={groupEx.is_unilateral ? 'lbs ea' : 'lbs'}
+                            placeholder="reps"
                             placeholderTextColor="#475569"
-                            value={setData.weight}
-                            onChangeText={(v) => onChangeWeight(originalExIdx, roundIdx, v)}
+                            value={setData.reps}
+                            onChangeText={(v) => onChangeReps(originalExIdx, roundIdx, v)}
                             editable={!isRoundComplete}
                             selectTextOnFocus
                           />
-                        )}
-                      </View>
+                        </View>
 
-                      <View className="flex-1 justify-center">
-                        <TextInput
-                          className={`h-9 rounded-lg px-1.5 py-0 text-center font-bold text-sm border ${
-                            isRoundComplete
-                              ? 'bg-emerald-900/20 text-emerald-300 border-emerald-700/50'
-                              : 'bg-slate-900 text-white border-slate-700'
-                          }`}
-                          style={{ textAlignVertical: 'center', includeFontPadding: false }}
-                          keyboardType="numeric"
-                          placeholder="reps"
-                          placeholderTextColor="#475569"
-                          value={setData.reps}
-                          onChangeText={(v) => onChangeReps(originalExIdx, roundIdx, v)}
-                          editable={!isRoundComplete}
-                          selectTextOnFocus
-                        />
-                      </View>
-
-                      <View className="w-11 justify-center items-center">
-                        <TouchableOpacity
-                          onPress={() => onCycleRir(originalExIdx, roundIdx)}
-                          activeOpacity={0.7}
-                          className={`h-9 w-full rounded-lg items-center justify-center border ${
-                            setData.rir !== null && setData.rir !== undefined
-                              ? 'bg-indigo-500/20 border-indigo-500/40'
-                              : 'bg-slate-900 border-slate-700'
-                          }`}
-                        >
-                          <Text
-                            className={`font-bold text-xs ${
+                        <View className="w-11 justify-center items-center">
+                          <TouchableOpacity
+                            onPress={() => onCycleRir(originalExIdx, roundIdx)}
+                            activeOpacity={0.7}
+                            className={`h-9 w-full rounded-lg items-center justify-center border ${
                               setData.rir !== null && setData.rir !== undefined
-                                ? 'text-indigo-200'
-                                : 'text-slate-500'
+                                ? 'bg-indigo-500/20 border-indigo-500/40'
+                                : 'bg-slate-900 border-slate-700'
                             }`}
                           >
-                            {formatRirLabel(setData.rir)}
-                          </Text>
-                        </TouchableOpacity>
+                            <Text
+                              className={`font-bold text-xs ${
+                                setData.rir !== null && setData.rir !== undefined
+                                  ? 'text-indigo-200'
+                                  : 'text-slate-500'
+                              }`}
+                            >
+                              {formatRirLabel(setData.rir)}
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
                       </View>
                     </View>
                   </View>
@@ -580,13 +790,13 @@ function SupersetRoundCard({
           </View>
 
           {/* Individual Exercise Rows within this Round */}
-          {groupItems.map((item, subIdx) => {
+          {roundExercises.map((item, subIdx) => {
             const groupEx = item.ex;
             const originalExIdx = item.originalIndex;
             const setData = groupEx.sets[roundIdx];
             if (!setData) return null;
 
-            const tag = `${letter}${groupEx.superset_order || subIdx + 1}`;
+            const tag = item.slotTag;
             const isDone = setData.is_completed;
             const activeSetType: SetType = setData.set_type || 'normal';
             const typeBadgeMeta = getSetTypeBadgeMeta(activeSetType, tag);
@@ -642,7 +852,7 @@ function SupersetRoundCard({
                       )}
                     </View>
                     <Text className="text-slate-400 text-[11px] pl-0.5" numberOfLines={1}>
-                      {prevSummary}
+                      Set {roundNumber} • {prevSummary}
                     </Text>
                   </View>
 
@@ -733,7 +943,7 @@ function SupersetRoundCard({
                 </View>
 
                 {/* Connector arrow between exercises inside the same round */}
-                {subIdx < groupItems.length - 1 && (
+                {subIdx < roundExercises.length - 1 && (
                   <View className="items-center my-1.5 flex-row justify-center">
                     <View className="h-[1px] bg-indigo-500/20 flex-1 mr-2" />
                     <View className="bg-indigo-950 px-2 py-0.5 rounded-full border border-indigo-500/30 flex-row items-center">
@@ -784,6 +994,7 @@ export default function ActiveWorkoutScreen() {
   const draft = useActiveWorkoutStore((s) => s.draft);
   const hasHydrated = useActiveWorkoutStore((s) => s._hasHydrated);
   const initializeDraft = useActiveWorkoutStore((s) => s.initializeDraft);
+  const patchDraft = useActiveWorkoutStore((s) => s.patchDraft);
   const updateWorkoutExercises = useActiveWorkoutStore((s) => s.updateWorkoutExercises);
   const setRestTimer = useActiveWorkoutStore((s) => s.setRestTimer);
   const markPendingSync = useActiveWorkoutStore((s) => s.markPendingSync);
@@ -818,6 +1029,11 @@ export default function ActiveWorkoutScreen() {
       : exRest || defaultRestSeconds || 60;
 
   const { exercises: catalogExercises, loading: catalogLoading, refetch: refreshCatalog } = useExercises();
+
+  const catalogById = useMemo(
+    () => new Map(catalogExercises.map((c) => [c.id, c])),
+    [catalogExercises]
+  );
 
   const filteredSwapExercises = useMemo(() => {
     const q = swapSearch.trim().toLowerCase();
@@ -987,8 +1203,146 @@ export default function ActiveWorkoutScreen() {
         return;
       }
       if (existingDraft.syncStatus === 'in_progress') {
-        setLoading(false);
-        return;
+        const hasCompletedSets = existingDraft.workoutExercises.some((ex) =>
+          ex.sets.some((s) => s.is_completed)
+        );
+        const hasSwappedExercises = existingDraft.workoutExercises.some((ex) => ex.is_swapped);
+        let shouldResumeExisting = true;
+
+        if (!hasCompletedSets) {
+          try {
+            const { data: latestRoutines, error: latestRErr } = await supabase
+              .from('routines')
+              .select('*, routine_days(*, routine_exercises(*, exercises(*)))')
+              .eq('user_id', userId)
+              .eq('status', 'active')
+              .limit(1);
+
+            if (!latestRErr && latestRoutines && latestRoutines.length > 0) {
+              const activeR = latestRoutines[0];
+              if (activeR.id !== existingDraft.routineId) {
+                shouldResumeExisting = false;
+              } else {
+                const latestDay = existingDraft.routineDayId
+                  ? activeR.routine_days?.find((d: any) => d.id === existingDraft.routineDayId)
+                  : activeR.routine_days?.find(
+                      (d: any) => d.day_number === existingDraft.dayNumber
+                    );
+
+                if (!latestDay) {
+                  shouldResumeExisting = false;
+                } else if (Array.isArray(latestDay.routine_exercises)) {
+                  const rawLatest = [...latestDay.routine_exercises].sort(
+                    (a: any, b: any) => (a.order_index || 0) - (b.order_index || 0)
+                  );
+
+                  const usedDraftIndices = new Set<number>();
+                  const matchedPairs: Array<{ re: any; draftEx: ActiveWorkoutExercise }> = [];
+
+                  let isExactExerciseSetMatch =
+                    !hasSwappedExercises &&
+                    rawLatest.length === existingDraft.workoutExercises.length;
+
+                  if (isExactExerciseSetMatch) {
+                    for (const re of rawLatest) {
+                      const reExId = re.exercise_id || re.exercises?.id;
+                      let matchIdx = existingDraft.workoutExercises.findIndex(
+                        (de, idx) =>
+                          !usedDraftIndices.has(idx) && de.routine_exercise_id === re.id
+                      );
+                      if (matchIdx === -1) {
+                        matchIdx = existingDraft.workoutExercises.findIndex(
+                          (de, idx) => !usedDraftIndices.has(idx) && de.exercise_id === reExId
+                        );
+                      }
+                      if (matchIdx === -1) {
+                        isExactExerciseSetMatch = false;
+                        break;
+                      }
+                      usedDraftIndices.add(matchIdx);
+                      matchedPairs.push({
+                        re,
+                        draftEx: existingDraft.workoutExercises[matchIdx],
+                      });
+                    }
+                  }
+
+                  let finalExercises: ActiveWorkoutExercise[];
+                  if (isExactExerciseSetMatch) {
+                    const reconciled = matchedPairs.map(({ re, draftEx }) => {
+                      const desiredSets = Math.max(1, Number(re.planned_sets) || 3);
+                      let nextSets = draftEx.sets.map((s, idx) => ({
+                        ...s,
+                        set_number: idx + 1,
+                      }));
+
+                      if (nextSets.length > desiredSets) {
+                        nextSets = nextSets.slice(0, desiredSets);
+                      } else if (nextSets.length < desiredSets) {
+                        const templateSet = nextSets[nextSets.length - 1];
+                        for (let k = nextSets.length + 1; k <= desiredSets; k++) {
+                          nextSets.push({
+                            set_number: k,
+                            weight: templateSet?.weight ?? draftEx.next_target_weight ?? '0',
+                            reps: templateSet?.reps ?? draftEx.next_target_reps ?? '10',
+                            prev_performance:
+                              templateSet?.prev_performance ?? draftEx.prev_performance ?? '—',
+                            is_completed: false,
+                            set_type: 'normal',
+                            rir: null,
+                          });
+                        }
+                      }
+
+                      const cleanMin =
+                        re.target_rep_min ?? re.target_reps ?? draftEx.target_rep_min ?? null;
+                      const cleanMax =
+                        re.target_rep_max ?? re.target_reps ?? draftEx.target_rep_max ?? null;
+
+                      return {
+                        ...draftEx,
+                        routine_exercise_id: re.id || draftEx.routine_exercise_id,
+                        superset_id: re.superset_id || null,
+                        superset_order: Number(re.superset_order) || 1,
+                        target_rep_min: cleanMin,
+                        target_rep_max: cleanMax,
+                        sets: nextSets,
+                      };
+                    });
+                    finalExercises = normalizeWorkoutSupersetGrouping(reconciled);
+                  } else {
+                    const latestExIds = rawLatest
+                      .map((re: any) => re.exercise_id || re.exercises?.id)
+                      .filter(Boolean);
+                    const latestHistoryMap = await fetchExerciseHistoryMap(userId, latestExIds);
+                    finalExercises = buildWorkoutExercisesFromRoutineRows(
+                      rawLatest,
+                      latestHistoryMap,
+                      usePreferencesStore.getState()
+                    );
+                  }
+
+                  patchDraft({
+                    routineName: activeR.name || existingDraft.routineName,
+                    daysInSplit: activeR.days_in_split || existingDraft.daysInSplit,
+                    cyclesPerRoutine:
+                      activeR.cycles_per_routine || existingDraft.cyclesPerRoutine,
+                    routineDayId: latestDay.id || existingDraft.routineDayId,
+                    dayName: latestDay.name || existingDraft.dayName,
+                    workoutExercises: finalExercises,
+                  });
+                }
+              }
+            }
+          } catch (refreshErr) {
+            console.warn('Unstarted draft superset refresh skipped:', refreshErr);
+          }
+        }
+
+        if (shouldResumeExisting) {
+          setLoading(false);
+          return;
+        }
       }
     }
 
@@ -1029,156 +1383,11 @@ export default function ActiveWorkoutScreen() {
 
     const exerciseHistoryMap = await fetchExerciseHistoryMap(userId, exerciseIds);
     const prefsSnapshot = usePreferencesStore.getState();
-    const fallbackRest = prefsSnapshot.defaultRestSeconds || 60;
-    const maxDbCap = prefsSnapshot.maxDumbbellWeightLbs;
-
-    const items: ActiveWorkoutExercise[] = rawExercises.map((re: any) => {
-      const exObj = re.exercises || {};
-      const exId = exObj.id || re.exercise_id;
-      const isBw = Boolean(exObj.is_bodyweight_only);
-      const isUni = Boolean(exObj.is_unilateral);
-      const eq = resolveExerciseEquipment(exObj);
-      const clampDb = (w: number) =>
-        eq === 'dumbbell' && maxDbCap && maxDbCap > 0 ? Math.min(w, maxDbCap) : w;
-      const plannedSetsCount = re.planned_sets || 3;
-      const history = exerciseHistoryMap[exId];
-      const prescribedMaxReps = re.target_rep_max ?? re.target_reps ?? null;
-      const prescribedMinReps = re.target_rep_min ?? re.target_reps ?? null;
-
-      let baseWeight: string;
-      let baseReps: string;
-      let exPrevPerfSummary: string = '—';
-
-      if (
-        history &&
-        (history.nextTargetWeight !== null ||
-          history.nextTargetReps !== null ||
-          history.completedSets.length > 0)
-      ) {
-        const firstSet = history.completedSets[0];
-        const lastSet = history.completedSets[history.completedSets.length - 1];
-
-        if (isBw) {
-          baseWeight = '0';
-          baseReps =
-            history.nextTargetReps !== null
-              ? history.nextTargetReps.toString()
-              : lastSet?.reps?.toString() ||
-                firstSet?.reps?.toString() ||
-                prescribedMaxReps?.toString() ||
-                '10';
-          exPrevPerfSummary =
-            lastSet?.reps !== undefined && lastSet?.reps !== null
-              ? `BW × ${lastSet.reps}`
-              : firstSet?.reps !== undefined && firstSet?.reps !== null
-              ? `BW × ${firstSet.reps}`
-              : '—';
-        } else {
-          const resolvedWeight =
-            history.nextTargetWeight !== null
-              ? history.nextTargetWeight
-              : history.lastCompletedWeight ?? history.maxCompletedWeight ?? firstSet?.weight;
-
-          if (resolvedWeight !== null && resolvedWeight !== undefined) {
-            baseWeight = clampDb(Number(resolvedWeight)).toString();
-          } else if (re.target_weight) {
-            baseWeight = clampDb(Number(re.target_weight)).toString();
-          } else {
-            baseWeight = String(getDefaultStartingWeight(exObj, maxDbCap));
-          }
-
-          baseReps =
-            history.nextTargetReps !== null
-              ? history.nextTargetReps.toString()
-              : lastSet?.reps?.toString() ||
-                firstSet?.reps?.toString() ||
-                prescribedMaxReps?.toString() ||
-                '10';
-
-          if (lastSet && lastSet.weight !== null && lastSet.reps !== null) {
-            exPrevPerfSummary = `${lastSet.weight} lbs × ${lastSet.reps}`;
-          } else if (firstSet && firstSet.weight !== null && firstSet.reps !== null) {
-            exPrevPerfSummary = `${firstSet.weight} lbs × ${firstSet.reps}`;
-          } else if (re.target_weight) {
-            exPrevPerfSummary = `${re.target_weight} lbs × ${prescribedMaxReps || 10}`;
-          }
-        }
-      } else {
-        if (isBw) {
-          baseWeight = '0';
-          baseReps = prescribedMaxReps ? prescribedMaxReps.toString() : '10';
-          exPrevPerfSummary = '—';
-        } else {
-          baseWeight = re.target_weight
-            ? clampDb(Number(re.target_weight)).toString()
-            : String(getDefaultStartingWeight(exObj, maxDbCap));
-          baseReps = prescribedMaxReps ? prescribedMaxReps.toString() : '10';
-          exPrevPerfSummary = re.target_weight
-            ? `${re.target_weight} lbs × ${prescribedMaxReps || 10}`
-            : '—';
-        }
-      }
-
-      const initialSets: ActiveWorkoutSet[] = [];
-      for (let i = 1; i <= plannedSetsCount; i++) {
-        const prevSetData = history?.completedSets?.[i - 1];
-        const setWeight = baseWeight;
-        let setReps = baseReps;
-        let setPrevPerf = exPrevPerfSummary;
-
-        if (prevSetData) {
-          if (isBw) {
-            if (prevSetData.reps !== null && prevSetData.reps !== undefined) {
-              setReps = prevSetData.reps.toString();
-              setPrevPerf = `BW × ${prevSetData.reps}`;
-            }
-          } else {
-            if (prevSetData.reps !== null && prevSetData.reps !== undefined) {
-              setReps = prevSetData.reps.toString();
-            }
-            if (
-              prevSetData.weight !== null &&
-              prevSetData.weight !== undefined &&
-              prevSetData.reps !== null &&
-              prevSetData.reps !== undefined
-            ) {
-              setPrevPerf = `${prevSetData.weight} lbs × ${prevSetData.reps}`;
-            }
-          }
-        }
-
-        initialSets.push({
-          set_number: i,
-          weight: setWeight,
-          reps: setReps,
-          prev_performance: setPrevPerf,
-          is_completed: false,
-          set_type: 'normal',
-          rir: null,
-        });
-      }
-
-      return {
-        routine_exercise_id: re.id,
-        exercise_id: exId,
-        name: exObj.name || 'Exercise',
-        default_rest_timer_seconds: exObj.default_rest_timer_seconds || fallbackRest,
-        is_bodyweight_only: isBw,
-        is_unilateral: isUni,
-        equipment: eq,
-        prev_performance: exPrevPerfSummary,
-        next_target_weight: baseWeight,
-        is_target_weight_manually_edited: false,
-        next_target_reps: baseReps,
-        is_target_reps_manually_edited: false,
-        target_rep_min: prescribedMinReps,
-        target_rep_max: prescribedMaxReps,
-        is_swapped: false,
-        superset_id: re.superset_id || null,
-        superset_order: re.superset_order || 1,
-        sets: initialSets,
-      };
-    });
+    const items = buildWorkoutExercisesFromRoutineRows(
+      rawExercises,
+      exerciseHistoryMap,
+      prefsSnapshot
+    );
 
     initializeDraft({
       userId,
@@ -1222,9 +1431,10 @@ export default function ActiveWorkoutScreen() {
 
       if (targetEx.superset_id) {
         const supersetGroup = workoutExercises.filter((e) => e.superset_id === targetEx.superset_id);
+        const roundGroup = supersetGroup.filter((e) => Boolean(e.sets[setIdx]));
         const isRoundComplete =
-          supersetGroup.length > 0 &&
-          supersetGroup.every((e) =>
+          roundGroup.length > 0 &&
+          roundGroup.every((e) =>
             e === targetEx ? true : Boolean(e.sets[setIdx]?.is_completed)
           );
 
@@ -1232,7 +1442,7 @@ export default function ActiveWorkoutScreen() {
           durationToSet = lockRestTimerToDefault
             ? defaultRestSeconds || 60
             : Math.max(
-                ...supersetGroup.map((e) =>
+                ...roundGroup.map((e) =>
                   getEffectiveRestSeconds(e.default_rest_timer_seconds)
                 )
               );
@@ -1907,11 +2117,22 @@ export default function ActiveWorkoutScreen() {
       {/* Main Exercise Set Logger */}
       <ScrollView className="flex-1 px-4 pt-4">
         {(() => {
+          const supersetCounts: Record<string, number> = {};
+          workoutExercises.forEach((ex) => {
+            if (ex.superset_id) {
+              supersetCounts[ex.superset_id] = (supersetCounts[ex.superset_id] || 0) + 1;
+            }
+          });
+
           const supersetLetterMap: Record<string, string> = {};
           let letterCode = 65; // 'A'
 
           workoutExercises.forEach((ex) => {
-            if (ex.superset_id && !supersetLetterMap[ex.superset_id]) {
+            if (
+              ex.superset_id &&
+              (supersetCounts[ex.superset_id] || 0) >= 2 &&
+              !supersetLetterMap[ex.superset_id]
+            ) {
               supersetLetterMap[ex.superset_id] = String.fromCharCode(letterCode++);
             }
           });
@@ -1921,8 +2142,11 @@ export default function ActiveWorkoutScreen() {
 
           for (let i = 0; i < workoutExercises.length; i++) {
             const ex = workoutExercises[i];
+            const isValidSuperset = Boolean(
+              ex.superset_id && (supersetCounts[ex.superset_id] || 0) >= 2
+            );
 
-            if (!ex.superset_id) {
+            if (!isValidSuperset) {
               const exIdx = i;
               let topSetE1RM = 0;
               ex.sets.forEach((st) => {
@@ -2110,14 +2334,26 @@ export default function ActiveWorkoutScreen() {
                   </View>
                 </View>
               );
-            } else if (!processedSupersets.has(ex.superset_id)) {
+            } else if (ex.superset_id && !processedSupersets.has(ex.superset_id)) {
               processedSupersets.add(ex.superset_id);
               const sId = ex.superset_id;
               const letter = supersetLetterMap[sId] || 'A';
-              const groupItems = workoutExercises
+              const sortedRawGroup = workoutExercises
                 .map((e, idx) => ({ ex: e, originalIndex: idx }))
                 .filter((item) => item.ex.superset_id === sId)
                 .sort((a, b) => (a.ex.superset_order || 1) - (b.ex.superset_order || 1));
+
+              const groupItems: SupersetGroupItem[] = sortedRawGroup.map((item, idx) => ({
+                ...item,
+                slotTag: `${letter}${item.ex.superset_order || idx + 1}`,
+              }));
+
+              const synergy = getSupersetSynergy(
+                groupItems.map((g) => ({
+                  name: g.ex.name,
+                  exercise_muscle_groups: catalogById.get(g.ex.exercise_id)?.exercise_muscle_groups || [],
+                }))
+              );
 
               const maxRounds = Math.max(...groupItems.map((item) => item.ex.sets.length), 1);
               const roundRestDuration = lockRestTimerToDefault
@@ -2136,60 +2372,170 @@ export default function ActiveWorkoutScreen() {
                 <View key={`superset_${sId}`} className="bg-indigo-950/20 border-2 border-indigo-500/40 rounded-3xl p-4 mb-6">
                   {/* Superset Header Banner */}
                   <View className="mb-4 pb-3 border-b border-indigo-500/30">
-                    <View className="flex-row justify-between items-center mb-2">
-                      <View className="flex-row items-center">
-                        <View className="bg-indigo-600 px-3 py-1 rounded-xl mr-2 flex-row items-center">
+                    <View className="flex-row justify-between items-center flex-wrap gap-1.5 mb-2.5">
+                      <View className="flex-row items-center flex-wrap gap-1.5 flex-1 mr-2">
+                        <View className="bg-indigo-600 px-3 py-1 rounded-xl flex-row items-center">
                           <Layers color="white" size={14} className="mr-1.5" />
                           <Text className="text-white font-extrabold text-xs tracking-wider">SUPERSET {letter}</Text>
                         </View>
+                        {synergy && (
+                          <View className={`${synergy.bgClass} ${synergy.borderClass} border px-2 py-0.5 rounded-lg`}>
+                            <Text className={`${synergy.textClass} text-[10px] font-bold`}>
+                              {synergy.label}
+                            </Text>
+                          </View>
+                        )}
                         <View className="bg-indigo-500/20 px-2 py-0.5 rounded-lg border border-indigo-500/30">
                           <Text className="text-indigo-300 text-[10px] font-bold">
                             {groupItems.length} Exercises • {maxRounds} Rounds
                           </Text>
                         </View>
                       </View>
-                      <View className="flex-row items-center">
+                      <View className="flex-row items-center shrink-0">
                         <Timer color="#a78bfa" size={13} className="mr-1" />
                         <Text className="text-indigo-300 text-xs font-semibold">{roundRestDuration}s Rest</Text>
                       </View>
                     </View>
 
-                    {/* Per-Slot Rep Targets & Swap Chips */}
-                    <View className="gap-1.5">
-                      {groupItems.map((g, idx) => {
-                        const tag = `${letter}${g.ex.superset_order || idx + 1}`;
-                        const slotRange = formatRepRange(g.ex.target_rep_min, g.ex.target_rep_max);
+                    {/* 2-Line Per-Lift Header Cards (Row 1: Tag, Name, Badges, Swap; Row 2: Live 1RM + Next Target) */}
+                    <View className="gap-2">
+                      {groupItems.map((g) => {
+                        const groupEx = g.ex;
+                        const originalExIdx = g.originalIndex;
+                        const tag = g.slotTag;
+                        const slotRange = formatRepRange(groupEx.target_rep_min, groupEx.target_rep_max);
+                        const atCap = isExerciseAtDbCap(groupEx, maxDumbbellWeightLbs);
+
+                        let topSetE1RM = 0;
+                        groupEx.sets.forEach((st) => {
+                          if (isWorkingCompletedSet(st)) {
+                            const e1rm = calculateEstimated1RM(
+                              parseFloat(st.weight) || 0,
+                              parseInt(st.reps, 10) || 0
+                            );
+                            if (e1rm > topSetE1RM) topSetE1RM = e1rm;
+                          }
+                        });
+
                         return (
                           <View
-                            key={`slot_hdr_${g.originalIndex}`}
-                            className="flex-row items-center justify-between bg-slate-900/70 px-2.5 py-1.5 rounded-xl border border-indigo-500/20"
+                            key={`slot_hdr_${originalExIdx}`}
+                            className="bg-slate-900/80 px-3 py-2.5 rounded-xl border border-indigo-500/25"
                           >
-                            <View className="flex-row items-center flex-1 mr-2">
-                              <View className="bg-indigo-500/30 px-1.5 py-0.5 rounded mr-1.5">
-                                <Text className="text-indigo-200 font-mono font-bold text-[10px]">{tag}</Text>
+                            {/* Row 1: Tag, Exercise Name, Badges, Swap */}
+                            <View className="flex-row items-center justify-between">
+                              <View className="flex-row items-center flex-1 flex-wrap gap-1.5 mr-2 min-w-0">
+                                <View className="bg-indigo-500/30 px-1.5 py-0.5 rounded border border-indigo-500/40">
+                                  <Text className="text-indigo-200 font-mono font-bold text-[10px]">{tag}</Text>
+                                </View>
+                                <Text className="text-slate-100 text-xs font-bold flex-shrink" numberOfLines={1}>
+                                  {groupEx.name}
+                                </Text>
+                                {groupEx.is_unilateral && (
+                                  <View className="bg-cyan-500/20 px-1 py-0.5 rounded border border-cyan-500/40">
+                                    <Text className="text-cyan-300 text-[8px] font-extrabold">PER SIDE</Text>
+                                  </View>
+                                )}
+                                {groupEx.is_swapped && (
+                                  <View className="bg-cyan-500/20 px-1 py-0.5 rounded border border-cyan-500/40">
+                                    <Text className="text-cyan-300 text-[8px] font-bold uppercase">Swapped</Text>
+                                  </View>
+                                )}
+                                {slotRange && (
+                                  <View className="bg-indigo-500/15 px-1.5 py-0.5 rounded border border-indigo-500/30">
+                                    <Text className="text-indigo-300 text-[10px] font-semibold">
+                                      {slotRange}
+                                    </Text>
+                                  </View>
+                                )}
                               </View>
-                              <Text className="text-slate-200 text-xs font-semibold flex-shrink" numberOfLines={1}>
-                                {g.ex.name}
-                              </Text>
-                              {g.ex.is_unilateral && (
-                                <View className="bg-cyan-500/20 px-1 py-0.5 rounded ml-1.5 border border-cyan-500/40">
-                                  <Text className="text-cyan-300 text-[8px] font-extrabold">PER SIDE</Text>
+                              <TouchableOpacity
+                                onPress={() => handleOpenSwapModal(originalExIdx)}
+                                activeOpacity={0.7}
+                                className="bg-slate-800 px-2.5 py-1 rounded-lg border border-slate-700 flex-row items-center shrink-0"
+                              >
+                                <RefreshCw color="#94a3b8" size={11} className="mr-1" />
+                                <Text className="text-slate-300 text-[10px] font-bold">Swap</Text>
+                              </TouchableOpacity>
+                            </View>
+
+                            {/* Row 2: Live 1RM + Next Target Control */}
+                            <View className="mt-2 pt-2 border-t border-slate-800/80 flex-row items-center justify-between flex-wrap gap-2">
+                              <View className="flex-row items-center flex-wrap gap-1.5">
+                                {topSetE1RM > 0 && !groupEx.is_bodyweight_only && (
+                                  <View className="bg-purple-500/20 px-2 py-0.5 rounded-lg border border-purple-500/30">
+                                    <Text className="text-purple-300 text-[10px] font-black">
+                                      1RM ~{Math.round(topSetE1RM)}
+                                    </Text>
+                                  </View>
+                                )}
+                                <View className="flex-row items-center">
+                                  <Sparkles color="#a78bfa" size={12} className="mr-1" />
+                                  <Text className="text-purple-300 text-[11px] font-semibold">
+                                    {groupEx.is_bodyweight_only
+                                      ? 'Next Target Reps'
+                                      : atCap
+                                      ? `Next Reps (${maxDumbbellWeightLbs} lb Cap)`
+                                      : 'Next Target'}
+                                  </Text>
+                                </View>
+                              </View>
+
+                              {groupEx.is_bodyweight_only ? (
+                                <View className="flex-row items-center bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-700">
+                                  <TextInput
+                                    className="text-white font-bold text-xs w-12 text-center"
+                                    style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                                    keyboardType="numeric"
+                                    value={groupEx.next_target_reps || ''}
+                                    onChangeText={(v) => handleChangeNextTargetReps(originalExIdx, v)}
+                                    selectTextOnFocus
+                                  />
+                                  <Text className="text-slate-400 text-[10px] font-medium ml-1">reps</Text>
+                                </View>
+                              ) : atCap ? (
+                                <View className="flex-row items-center gap-1.5">
+                                  <View className="flex-row items-center bg-slate-950/70 px-2 py-1 rounded-lg border border-emerald-500/30">
+                                    <TextInput
+                                      className="text-emerald-300 font-bold text-xs w-9 text-center"
+                                      style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                                      keyboardType="numeric"
+                                      value={groupEx.next_target_weight}
+                                      onChangeText={(v) => handleChangeNextTarget(originalExIdx, v)}
+                                      selectTextOnFocus
+                                    />
+                                    <Text className="text-emerald-400/80 text-[10px] font-medium">
+                                      {groupEx.is_unilateral ? 'lb ea' : 'lb'}
+                                    </Text>
+                                  </View>
+                                  <View className="flex-row items-center bg-slate-950 px-2.5 py-1 rounded-lg border border-purple-500/40">
+                                    <TextInput
+                                      className="text-white font-bold text-xs w-10 text-center"
+                                      style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                                      keyboardType="numeric"
+                                      value={groupEx.next_target_reps || ''}
+                                      onChangeText={(v) => handleChangeNextTargetReps(originalExIdx, v)}
+                                      selectTextOnFocus
+                                    />
+                                    <Text className="text-purple-300 text-[10px] font-medium ml-1">reps</Text>
+                                  </View>
+                                </View>
+                              ) : (
+                                <View className="flex-row items-center bg-slate-950 px-2.5 py-1 rounded-lg border border-slate-700">
+                                  <TextInput
+                                    className="text-white font-bold text-xs w-12 text-center"
+                                    style={{ textAlignVertical: 'center', includeFontPadding: false }}
+                                    keyboardType="numeric"
+                                    value={groupEx.next_target_weight}
+                                    onChangeText={(v) => handleChangeNextTarget(originalExIdx, v)}
+                                    selectTextOnFocus
+                                  />
+                                  <Text className="text-slate-400 text-[10px] font-medium ml-1">
+                                    {groupEx.is_unilateral ? 'lbs ea' : 'lbs'}
+                                  </Text>
                                 </View>
                               )}
-                              {slotRange && (
-                                <Text className="text-indigo-300/80 text-[10px] font-medium ml-1.5">
-                                  {slotRange}
-                                </Text>
-                              )}
                             </View>
-                            <TouchableOpacity
-                              onPress={() => handleOpenSwapModal(g.originalIndex)}
-                              activeOpacity={0.7}
-                              className="bg-slate-800 px-2 py-1 rounded-lg border border-slate-700 flex-row items-center"
-                            >
-                              <RefreshCw color="#94a3b8" size={11} className="mr-1" />
-                              <Text className="text-slate-300 text-[10px] font-bold">Swap</Text>
-                            </TouchableOpacity>
                           </View>
                         );
                       })}
@@ -2217,7 +2563,7 @@ export default function ActiveWorkoutScreen() {
                   ))}
 
                   {/* Add / Remove Trailing Uncompleted Superset Round Buttons */}
-                  <View className="flex-row gap-2 mb-4">
+                  <View className="flex-row gap-2">
                     <TouchableOpacity
                       onPress={() => handleAddSupersetRound(sId)}
                       className="flex-1 py-2.5 items-center justify-center bg-indigo-900/40 rounded-xl border border-indigo-500/40 flex-row"
@@ -2234,100 +2580,6 @@ export default function ActiveWorkoutScreen() {
                         <Text className="text-rose-300 font-semibold text-sm">Remove Round</Text>
                       </TouchableOpacity>
                     )}
-                  </View>
-
-                  {/* Superset Next Session Targets Section */}
-                  <View className="bg-slate-900/90 p-3.5 rounded-2xl border border-slate-800">
-                    <View className="flex-row items-center mb-2.5">
-                      <Sparkles color="#a78bfa" size={15} className="mr-1.5" />
-                      <Text className="text-purple-300 text-xs font-bold uppercase tracking-wider">
-                        Next Session Targets
-                      </Text>
-                    </View>
-                    <View className="space-y-2">
-                      {groupItems.map((item, subIdx) => {
-                        const groupEx = item.ex;
-                        const originalExIdx = item.originalIndex;
-                        const tag = `${letter}${groupEx.superset_order || subIdx + 1}`;
-                        const atCap = isExerciseAtDbCap(groupEx, maxDumbbellWeightLbs);
-                        return (
-                          <View
-                            key={`target_${originalExIdx}`}
-                            className="flex-row items-center justify-between bg-slate-800/60 px-3 py-2 rounded-xl border border-slate-700/50 mb-1.5"
-                          >
-                            <View className="flex-1 mr-2">
-                              <View className="flex-row items-center">
-                                <View className="bg-indigo-500/30 px-1.5 py-0.5 rounded mr-1.5">
-                                  <Text className="text-indigo-300 font-mono font-bold text-[10px]">{tag}</Text>
-                                </View>
-                                <Text className="text-slate-200 text-xs font-semibold flex-shrink" numberOfLines={1}>
-                                  {groupEx.name}
-                                </Text>
-                              </View>
-                              {atCap && (
-                                <Text className="text-emerald-300 text-[10px] font-bold mt-0.5">
-                                  {maxDumbbellWeightLbs}lb Cap • Next Reps
-                                </Text>
-                              )}
-                            </View>
-                            {groupEx.is_bodyweight_only ? (
-                              <View className="flex-row items-center bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-700">
-                                <TextInput
-                                  className="text-white font-bold text-xs w-14 text-center"
-                                  style={{ textAlignVertical: 'center', includeFontPadding: false }}
-                                  keyboardType="numeric"
-                                  value={groupEx.next_target_reps || ''}
-                                  onChangeText={(v) => handleChangeNextTargetReps(originalExIdx, v)}
-                                  selectTextOnFocus
-                                />
-                                <Text className="text-slate-400 text-[10px] font-medium ml-1">reps</Text>
-                              </View>
-                            ) : atCap ? (
-                              <View className="flex-row items-center gap-1.5">
-                                <View className="flex-row items-center bg-slate-900/70 px-2 py-1 rounded-lg border border-emerald-500/30">
-                                  <TextInput
-                                    className="text-emerald-300 font-bold text-xs w-9 text-center"
-                                    style={{ textAlignVertical: 'center', includeFontPadding: false }}
-                                    keyboardType="numeric"
-                                    value={groupEx.next_target_weight}
-                                    onChangeText={(v) => handleChangeNextTarget(originalExIdx, v)}
-                                    selectTextOnFocus
-                                  />
-                                  <Text className="text-emerald-400/80 text-[10px] font-medium">
-                                    {groupEx.is_unilateral ? 'lb ea' : 'lb'}
-                                  </Text>
-                                </View>
-                                <View className="flex-row items-center bg-slate-900 px-2.5 py-1 rounded-lg border border-purple-500/40">
-                                  <TextInput
-                                    className="text-white font-bold text-xs w-10 text-center"
-                                    style={{ textAlignVertical: 'center', includeFontPadding: false }}
-                                    keyboardType="numeric"
-                                    value={groupEx.next_target_reps || ''}
-                                    onChangeText={(v) => handleChangeNextTargetReps(originalExIdx, v)}
-                                    selectTextOnFocus
-                                  />
-                                  <Text className="text-purple-300 text-[10px] font-medium ml-1">reps</Text>
-                                </View>
-                              </View>
-                            ) : (
-                              <View className="flex-row items-center bg-slate-900 px-2.5 py-1 rounded-lg border border-slate-700">
-                                <TextInput
-                                  className="text-white font-bold text-xs w-14 text-center"
-                                  style={{ textAlignVertical: 'center', includeFontPadding: false }}
-                                  keyboardType="numeric"
-                                  value={groupEx.next_target_weight}
-                                  onChangeText={(v) => handleChangeNextTarget(originalExIdx, v)}
-                                  selectTextOnFocus
-                                />
-                                <Text className="text-slate-400 text-[10px] font-medium ml-1">
-                                  {groupEx.is_unilateral ? 'lbs ea' : 'lbs'}
-                                </Text>
-                              </View>
-                            )}
-                          </View>
-                        );
-                      })}
-                    </View>
                   </View>
                 </View>
               );

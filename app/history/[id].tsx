@@ -15,6 +15,7 @@ import {
   Award,
   Trophy,
   ArrowRightLeft,
+  ArrowDown,
   Zap,
 } from 'lucide-react-native';
 import {
@@ -346,11 +347,22 @@ export default function SessionDetailScreen() {
 
         {(() => {
           const sessionExercises = session.session_exercises || [];
+          const supersetCounts: Record<string, number> = {};
+          sessionExercises.forEach((se: any) => {
+            if (se.superset_id) {
+              supersetCounts[se.superset_id] = (supersetCounts[se.superset_id] || 0) + 1;
+            }
+          });
+
           const supersetLetterMap: Record<string, string> = {};
           let letterCode = 65; // 'A'
 
           sessionExercises.forEach((se: any) => {
-            if (se.superset_id && !supersetLetterMap[se.superset_id]) {
+            if (
+              se.superset_id &&
+              (supersetCounts[se.superset_id] || 0) >= 2 &&
+              !supersetLetterMap[se.superset_id]
+            ) {
               supersetLetterMap[se.superset_id] = String.fromCharCode(letterCode++);
             }
           });
@@ -360,8 +372,11 @@ export default function SessionDetailScreen() {
 
           for (let i = 0; i < sessionExercises.length; i++) {
             const se = sessionExercises[i];
+            const isValidSuperset = Boolean(
+              se.superset_id && (supersetCounts[se.superset_id] || 0) >= 2
+            );
 
-            if (!se.superset_id) {
+            if (!isValidSuperset) {
               // Calculate top working e1RM for this exercise (exclude warmup sets)
               let topE1RM = 0;
               let topWeight = 0;
@@ -451,7 +466,7 @@ export default function SessionDetailScreen() {
                   )}
                 </View>
               );
-            } else if (!processedSupersets.has(se.superset_id)) {
+            } else if (se.superset_id && !processedSupersets.has(se.superset_id)) {
               processedSupersets.add(se.superset_id);
               const sId = se.superset_id;
               const letter = supersetLetterMap[sId] || 'A';
@@ -459,97 +474,200 @@ export default function SessionDetailScreen() {
                 .filter((item: any) => item.superset_id === sId)
                 .sort((a: any, b: any) => (a.superset_order || 1) - (b.superset_order || 1));
 
+              const preparedGroup = groupItems.map((groupEx: any, subIdx: number) => {
+                const slotTag = `${letter}${groupEx.superset_order || subIdx + 1}`;
+                const sortedSets = [...(groupEx.session_sets || [])].sort(
+                  (a: any, b: any) => (a.set_number || 0) - (b.set_number || 0)
+                );
+                let topE1RM = 0;
+                sortedSets.forEach((st: any) => {
+                  if (isWorkingCompletedSet(st)) {
+                    const curE1RM = calculateEstimated1RM(
+                      Number(st.weight) || 0,
+                      Number(st.reps) || 0
+                    );
+                    if (curE1RM > topE1RM) topE1RM = curE1RM;
+                  }
+                });
+                return {
+                  groupEx,
+                  slotTag,
+                  sortedSets,
+                  topE1RM,
+                };
+              });
+
+              const maxRounds = Math.max(
+                ...preparedGroup.map((g: any) => g.sortedSets.length),
+                0
+              );
+
               elements.push(
                 <View
                   key={`superset_${sId}`}
                   className="bg-indigo-950/20 border-2 border-indigo-500/40 rounded-3xl p-4 mb-4"
                 >
                   {/* Superset Header */}
-                  <View className="flex-row justify-between items-center mb-3 pb-2 border-b border-indigo-500/20">
-                    <View className="flex-row items-center">
-                      <View className="bg-indigo-600 px-2.5 py-1 rounded-lg mr-2 flex-row items-center">
-                        <Layers color="white" size={12} className="mr-1" />
-                        <Text className="text-white font-extrabold text-xs tracking-wider">
-                          SUPERSET {letter}
-                        </Text>
-                      </View>
-                      <Text className="text-indigo-200 text-xs font-semibold">
-                        {groupItems.map((g: any) => g.exercises?.name || 'Exercise').join(' + ')}
-                      </Text>
-                    </View>
-                  </View>
-
-                  {groupItems.map((groupEx: any, subIdx: number) => {
-                    const tag = `${letter}${groupEx.superset_order || subIdx + 1}`;
-                    const sortedSets = [...(groupEx.session_sets || [])].sort(
-                      (a: any, b: any) => (a.set_number || 0) - (b.set_number || 0)
-                    );
-                    return (
-                      <View
-                        key={groupEx.id || `sub_${subIdx}`}
-                        className="bg-slate-900/90 p-3.5 rounded-2xl border border-slate-800 mb-2.5"
-                      >
-                        <View className="flex-row items-center mb-2.5">
-                          <View className="bg-indigo-500/30 border border-indigo-500/50 px-2 py-0.5 rounded mr-2">
-                            <Text className="text-indigo-300 font-mono font-bold text-xs">{tag}</Text>
-                          </View>
-                          <Text className="text-white font-bold text-base flex-shrink" numberOfLines={1}>
-                            {groupEx.exercises?.name || 'Exercise'}
+                  <View className="mb-3 pb-3 border-b border-indigo-500/25">
+                    <View className="flex-row justify-between items-center flex-wrap gap-1.5 mb-2.5">
+                      <View className="flex-row items-center flex-wrap gap-1.5">
+                        <View className="bg-indigo-600 px-2.5 py-1 rounded-lg flex-row items-center">
+                          <Layers color="white" size={12} className="mr-1" />
+                          <Text className="text-white font-extrabold text-xs tracking-wider">
+                            SUPERSET {letter}
                           </Text>
-                          {groupEx.exercises?.is_unilateral && (
-                            <View className="ml-2 bg-cyan-500/15 border border-cyan-500/30 px-1.5 py-0.5 rounded">
-                              <Text className="text-cyan-300 text-[9px] font-extrabold uppercase">
-                                PER SIDE
+                        </View>
+                        <View className="bg-indigo-500/20 px-2 py-0.5 rounded-lg border border-indigo-500/30">
+                          <Text className="text-indigo-300 text-[10px] font-bold">
+                            {preparedGroup.length} Exercises • {maxRounds} Rounds
+                          </Text>
+                        </View>
+                      </View>
+                    </View>
+
+                    {/* Compact Per-Lift Summary & Est. 1RM / Next Target */}
+                    <View className="gap-1.5">
+                      {preparedGroup.map(({ groupEx, slotTag, topE1RM }: any, idx: number) => (
+                        <View
+                          key={groupEx.id || `hdr_${idx}`}
+                          className="bg-slate-900/80 px-3 py-2 rounded-xl border border-indigo-500/20"
+                        >
+                          <View className="flex-row items-center justify-between flex-wrap gap-1.5">
+                            <View className="flex-row items-center flex-1 mr-2 min-w-0">
+                              <View className="bg-indigo-500/30 border border-indigo-500/50 px-1.5 py-0.5 rounded mr-2">
+                                <Text className="text-indigo-300 font-mono font-bold text-[10px]">
+                                  {slotTag}
+                                </Text>
+                              </View>
+                              <Text
+                                className="text-white font-bold text-xs flex-shrink"
+                                numberOfLines={1}
+                              >
+                                {groupEx.exercises?.name || 'Exercise'}
+                              </Text>
+                              {groupEx.exercises?.is_unilateral && (
+                                <View className="ml-1.5 bg-cyan-500/15 border border-cyan-500/30 px-1.5 py-0.5 rounded shrink-0">
+                                  <Text className="text-cyan-300 text-[8px] font-extrabold uppercase">
+                                    PER SIDE
+                                  </Text>
+                                </View>
+                              )}
+                            </View>
+                            {topE1RM > 0 && !groupEx.exercises?.is_bodyweight_only && (
+                              <View className="bg-blue-500/10 px-2 py-0.5 rounded-lg border border-blue-500/30 shrink-0">
+                                <Text className="text-blue-300 font-extrabold text-[10px]">
+                                  Est. 1RM: {Math.round(topE1RM)} lbs
+                                </Text>
+                              </View>
+                            )}
+                          </View>
+
+                          {(groupEx.next_target_weight || groupEx.next_target_reps) && (
+                            <View className="mt-1.5 pt-1.5 border-t border-slate-800/80 flex-row items-center justify-between">
+                              <View className="flex-row items-center">
+                                <Sparkles color="#a78bfa" size={11} className="mr-1" />
+                                <Text className="text-purple-300 text-[11px] font-semibold">
+                                  Recorded Next Target
+                                </Text>
+                              </View>
+                              <Text className="text-white font-bold text-[11px]">
+                                {groupEx.exercises?.is_bodyweight_only
+                                  ? `${groupEx.next_target_reps ?? '—'} reps`
+                                  : groupEx.next_target_weight && groupEx.next_target_reps
+                                  ? `${groupEx.next_target_weight} lbs${groupEx.exercises?.is_unilateral ? ' ea' : ''} × ${groupEx.next_target_reps} reps`
+                                  : groupEx.next_target_weight
+                                  ? `${groupEx.next_target_weight} lbs${groupEx.exercises?.is_unilateral ? ' ea' : ''}`
+                                  : `${groupEx.next_target_reps} reps`}
                               </Text>
                             </View>
                           )}
                         </View>
+                      ))}
+                    </View>
+                  </View>
 
-                        <View className="space-y-1">
-                          {sortedSets.map((st: any) => (
-                            <View
-                              key={st.id || st.set_number}
-                              className={`flex-row justify-between items-center px-3 py-2 rounded-xl mb-1 ${
-                                (st.set_type || 'normal') === 'warmup'
-                                  ? 'bg-amber-950/20 border border-amber-500/20'
-                                  : 'bg-slate-800/50'
-                              }`}
-                            >
-                              <View className="flex-row items-center gap-2 flex-1 mr-2">
-                                <Text className="text-slate-400 font-bold text-xs">
-                                  Set {st.set_number}
-                                </Text>
-                                {renderSetBadges(st, groupEx.exercises?.is_bodyweight_only)}
-                              </View>
-                              <Text className="text-white font-black text-sm">
-                                {groupEx.exercises?.is_bodyweight_only
-                                  ? 'Bodyweight'
-                                  : `${st.weight} lbs${groupEx.exercises?.is_unilateral ? ' ea' : ''}`}{' '}
-                                × {st.reps} reps
-                              </Text>
-                            </View>
-                          ))}
-                        </View>
+                  {/* Interleaved Round-by-Round Cards */}
+                  {Array.from({ length: maxRounds }).map((_, roundIdx) => {
+                    const roundNumber = roundIdx + 1;
+                    const roundEntries = preparedGroup.filter((g: any) =>
+                      Boolean(g.sortedSets[roundIdx])
+                    );
+                    if (roundEntries.length === 0) return null;
 
-                        {(groupEx.next_target_weight || groupEx.next_target_reps) && (
-                          <View className="mt-2.5 pt-2 border-t border-slate-800 flex-row items-center justify-between">
-                            <View className="flex-row items-center">
-                              <Sparkles color="#a78bfa" size={12} className="mr-1" />
-                              <Text className="text-purple-300 text-xs font-semibold">
-                                Recorded Next Target
-                              </Text>
-                            </View>
-                            <Text className="text-white font-bold text-xs">
-                              {groupEx.exercises?.is_bodyweight_only
-                                ? `${groupEx.next_target_reps ?? '—'} reps`
-                                : groupEx.next_target_weight && groupEx.next_target_reps
-                                ? `${groupEx.next_target_weight} lbs${groupEx.exercises?.is_unilateral ? ' ea' : ''} × ${groupEx.next_target_reps} reps`
-                                : groupEx.next_target_weight
-                                ? `${groupEx.next_target_weight} lbs${groupEx.exercises?.is_unilateral ? ' ea' : ''}`
-                                : `${groupEx.next_target_reps} reps`}
+                    return (
+                      <View
+                        key={`hist_round_${sId}_${roundNumber}`}
+                        className="bg-slate-900/90 p-3.5 rounded-2xl border border-slate-800 mb-2.5"
+                      >
+                        <View className="flex-row items-center mb-2.5 pb-1.5 border-b border-slate-800/80">
+                          <View className="w-5 h-5 rounded-full bg-indigo-600/30 items-center justify-center mr-2">
+                            <Text className="text-indigo-300 font-black text-[10px]">
+                              {roundNumber}
                             </Text>
                           </View>
-                        )}
+                          <Text className="text-white font-extrabold text-xs tracking-wide">
+                            ROUND {roundNumber}
+                          </Text>
+                        </View>
+
+                        <View className="rounded-xl border border-slate-800 overflow-hidden bg-slate-800/40">
+                          {roundEntries.map((entry: any, entryIdx: number) => {
+                            const { groupEx, slotTag, sortedSets } = entry;
+                            const st = sortedSets[roundIdx];
+                            const isWarmup = (st.set_type || 'normal') === 'warmup';
+
+                            return (
+                              <View key={st.id || `${slotTag}_set_${st.set_number}`}>
+                                {entryIdx > 0 && (
+                                  <View className="border-t border-indigo-500/20 bg-indigo-950/30 px-3 py-1 flex-row items-center justify-center">
+                                    <ArrowDown color="#818cf8" size={10} className="mr-1" />
+                                    <Text className="text-indigo-300 text-[9px] font-bold uppercase tracking-wider">
+                                      Paired • {slotTag}
+                                    </Text>
+                                  </View>
+                                )}
+                                <View
+                                  className={`px-3 py-2.5 ${
+                                    isWarmup ? 'bg-amber-950/20' : ''
+                                  }`}
+                                >
+                                  <View className="flex-row justify-between items-center">
+                                    <View className="flex-row items-center flex-1 mr-2 min-w-0">
+                                      <View className="bg-indigo-500/30 border border-indigo-500/50 px-1.5 py-0.5 rounded mr-2 shrink-0">
+                                        <Text className="text-indigo-300 font-mono font-bold text-[10px]">
+                                          {slotTag}
+                                        </Text>
+                                      </View>
+                                      <View className="flex-1 min-w-0">
+                                        <Text
+                                          className="text-white font-bold text-xs"
+                                          numberOfLines={1}
+                                        >
+                                          {groupEx.exercises?.name || 'Exercise'}
+                                        </Text>
+                                        <View className="flex-row items-center flex-wrap gap-1.5 mt-1">
+                                          <Text className="text-slate-400 font-bold text-[10px]">
+                                            Set {st.set_number}
+                                          </Text>
+                                          {renderSetBadges(
+                                            st,
+                                            groupEx.exercises?.is_bodyweight_only
+                                          )}
+                                        </View>
+                                      </View>
+                                    </View>
+                                    <Text className="text-white font-black text-sm shrink-0">
+                                      {groupEx.exercises?.is_bodyweight_only
+                                        ? 'Bodyweight'
+                                        : `${st.weight} lbs${groupEx.exercises?.is_unilateral ? ' ea' : ''}`}{' '}
+                                      × {st.reps} reps
+                                    </Text>
+                                  </View>
+                                </View>
+                              </View>
+                            );
+                          })}
+                        </View>
                       </View>
                     );
                   })}
